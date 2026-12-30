@@ -17,6 +17,7 @@ pub mod install;
 pub mod perf;
 pub mod platform;
 pub mod png_stream;
+pub mod psd_compose;
 pub mod psd_layer_cache;
 pub mod psd_preview;
 pub mod region_decoder;

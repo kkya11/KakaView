@@ -256,14 +256,7 @@ fn decode_psd_layers_fallback(
     if u64::from(doc_w) * u64::from(doc_h) * 4 > 512 * 1024 * 1024 {
         return Err("PSD 尺寸过大，无法图层合成预览".into());
     }
-    let tree = file.layer_tree_max_depth(64);
-    let mut canvas = RgbaImage::new(doc_w, doc_h);
-    for root in &tree {
-        if let Some(layer_img) = composite_psd_node(file, root, doc_w, doc_h, false, is_wanted)? {
-            composite_psd_over(&mut canvas, &layer_img);
-        }
-    }
-    Ok(canvas)
+    crate::psd_compose::compose_layers(file, &|| is_wanted())
 }
 
 pub fn decode_psd_cancellable(
@@ -585,47 +578,11 @@ fn apply_layer_opacity(image: &mut RgbaImage, opacity: u8) {
     }
 }
 
-fn composite_psd_node(
-    file: &rust_motion_psd::PsdFile,
-    node: &rust_motion_psd::LayerNode,
-    doc_w: u32,
-    doc_h: u32,
-    selected_root: bool,
-    is_wanted: &impl Fn() -> bool,
-) -> Result<Option<RgbaImage>, String> {
-    if !is_wanted() {
-        return Err("已取消当前图片的解码".into());
-    }
-    let record = file
-        .layers()
-        .get(node.index())
-        .ok_or_else(|| "图层索引越界".to_string())?;
-    if !selected_root && !record.is_visible() {
-        return Ok(None);
-    }
-
-    if node.is_group() {
-        let mut group = RgbaImage::new(doc_w, doc_h);
-        for child in node.children() {
-            if let Some(child_image) = composite_psd_node(file, child, doc_w, doc_h, false, is_wanted)? {
-                composite_psd_over(&mut group, &child_image);
-            }
-        }
-        apply_layer_opacity(&mut group, record.opacity);
-        Ok(Some(group))
-    } else {
-        let (image, _, _, _) = decode_psd_layer_core(file, node.index(), true, 0, selected_root, is_wanted)?;
-        Ok(Some(image))
-    }
-}
-
 fn decode_psd_group(
     file: &rust_motion_psd::PsdFile,
     layer_index: usize,
     is_wanted: &impl Fn() -> bool,
 ) -> Result<(RgbaImage, String), String> {
-    let doc_w = u32::from(file.header.width);
-    let doc_h = u32::from(file.header.height);
     let tree = file.layer_tree_max_depth(64);
     fn find_node(
         nodes: &[rust_motion_psd::LayerNode],
@@ -650,8 +607,7 @@ fn decode_psd_group(
         .get(layer_index)
         .ok_or_else(|| "图层索引越界".to_string())?
         .name();
-    let image = composite_psd_node(file, node, doc_w, doc_h, true, is_wanted)?
-        .ok_or_else(|| "图层组没有可显示的内容".to_string())?;
+    let image = crate::psd_compose::compose_subtree(file, node, &|| is_wanted())?;
     Ok((image, name))
 }
 

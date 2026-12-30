@@ -744,8 +744,15 @@ pub fn font_number(size: f32) -> FontId {
     FontId::new(size, MONO)
 }
 
-/// 注册 Inter（英文/数字）+ 思源黑体 + 系统微软雅黑（中文 Regular / Bold 分离），避免中文粗体不粗或缺字方框。
-pub fn install_fonts(ctx: &egui::Context) {
+fn shared_font_data(bytes: Vec<u8>) -> FontData {
+    static POOL: std::sync::OnceLock<std::sync::Mutex<Vec<&'static [u8]>>> = std::sync::OnceLock::new();
+    let pool = POOL.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    let slice: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+    pool.lock().unwrap_or_else(|e| e.into_inner()).push(slice);
+    FontData::from_static(slice)
+}
+
+fn build_font_definitions() -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
 
     let inter_reg: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.ttf");
@@ -768,11 +775,11 @@ pub fn install_fonts(ctx: &egui::Context) {
     let fonts_dir = PathBuf::from(windir).join("Fonts");
 
     let mut reg_keys = Vec::new();
-    for name in ["msyh.ttc", "msyhl.ttc", "simhei.ttf", "simsun.ttc"] {
+    for name in ["msyh.ttc", "msyhl.ttc", "simhei.ttf"] {
         if let Ok(bytes) = std::fs::read(fonts_dir.join(name)) {
             fonts
                 .font_data
-                .insert("cjk-reg".into(), FontData::from_owned(bytes).into());
+                .insert("cjk-reg".into(), shared_font_data(bytes).into());
             reg_keys.push("cjk-reg".to_string());
             break;
         }
@@ -781,7 +788,7 @@ pub fn install_fonts(ctx: &egui::Context) {
     if let Ok(bytes) = std::fs::read(fonts_dir.join("msyhbd.ttc")) {
         fonts
             .font_data
-            .insert("cjk-bold".into(), FontData::from_owned(bytes).into());
+            .insert("cjk-bold".into(), shared_font_data(bytes).into());
     }
 
     fonts.font_data.insert(
@@ -790,41 +797,24 @@ pub fn install_fonts(ctx: &egui::Context) {
     );
     reg_keys.push("noto-subset".to_string());
 
-    let mut sym_tail = Vec::new();
-    if let Ok(bytes) = std::fs::read(fonts_dir.join("seguisym.ttf")) {
-        fonts
-            .font_data
-            .insert("sym-fallback".into(), FontData::from_owned(bytes).into());
-        sym_tail.push("sym-fallback".to_string());
-    }
-    if let Ok(bytes) = std::fs::read(fonts_dir.join("simsunb.ttf")) {
-        fonts
-            .font_data
-            .insert("cjk-extb".into(), FontData::from_owned(bytes).into());
-        sym_tail.push("cjk-extb".to_string());
-    }
+    // 符号与 Emoji 回退使用 egui 内置字体（default_fonts 已包含），避免读入数 MB~20MB 的系统大字体
+    let tail_chain: Vec<String> = ["NotoEmoji-Regular", "emoji-icon-font"]
+        .into_iter()
+        .filter(|k| fonts.font_data.contains_key(*k))
+        .map(str::to_string)
+        .collect();
 
-    let mut emoji_tail: Vec<String> = Vec::new();
-    if let Ok(bytes) = std::fs::read(fonts_dir.join("seguiemj.ttf")) {
-        fonts
-            .font_data
-            .insert("emoji-fallback".into(), FontData::from_owned(bytes).into());
-        emoji_tail.push("emoji-fallback".to_string());
-    }
-
-    // Proportional = Inter Regular + CJK Regular + 符号/生僻字回退 + Emoji 兜底
+    // Proportional = Inter Regular + CJK Regular + 思源黑体子集 + 内置符号/Emoji 兜底
     let mut prop_chain = vec!["inter".to_string()];
     prop_chain.extend(reg_keys.iter().cloned());
-    prop_chain.extend(sym_tail.iter().cloned());
-    prop_chain.extend(emoji_tail.iter().cloned());
+    prop_chain.extend(tail_chain.iter().cloned());
     prop_chain.retain(|k| fonts.font_data.contains_key(k));
     fonts.families.insert(FontFamily::Proportional, prop_chain);
 
     // Medium = Inter Medium + CJK Regular（中文走微软雅黑 Regular，仅拉丁 Medium 稍粗）
     let mut med_chain = vec!["inter-medium".to_string()];
     med_chain.extend(reg_keys.iter().cloned());
-    med_chain.extend(sym_tail.iter().cloned());
-    med_chain.extend(emoji_tail.iter().cloned());
+    med_chain.extend(tail_chain.iter().cloned());
     med_chain.retain(|k| fonts.font_data.contains_key(k));
     fonts.families.insert(fam_medium(), med_chain);
 
@@ -834,8 +824,7 @@ pub fn install_fonts(ctx: &egui::Context) {
         sb_chain.push("cjk-bold".to_string());
     }
     sb_chain.extend(reg_keys.iter().cloned());
-    sb_chain.extend(sym_tail.iter().cloned());
-    sb_chain.extend(emoji_tail.iter().cloned());
+    sb_chain.extend(tail_chain.iter().cloned());
     sb_chain.retain(|k| fonts.font_data.contains_key(k));
     fonts.families.insert(fam_semibold(), sb_chain);
 
@@ -846,15 +835,14 @@ pub fn install_fonts(ctx: &egui::Context) {
         if let Ok(bytes) = std::fs::read(fonts_dir.join(name)) {
             fonts
                 .font_data
-                .insert("mono-digits".into(), FontData::from_owned(bytes).into());
+                .insert("mono-digits".into(), shared_font_data(bytes).into());
             mono_chain.push("mono-digits".to_string());
             break;
         }
     }
     mono_chain.push("inter".to_string());
     mono_chain.extend(reg_keys.iter().cloned());
-    mono_chain.extend(sym_tail.iter().cloned());
-    mono_chain.extend(emoji_tail.iter().cloned());
+    mono_chain.extend(tail_chain.iter().cloned());
     fonts.families.insert(MONO, mono_chain);
     if let Some(m) = fonts.families.get_mut(&FontFamily::Monospace) {
         m.retain(|name| name != "Hack");
@@ -865,9 +853,72 @@ pub fn install_fonts(ctx: &egui::Context) {
         .flat_map(|chain| chain.iter().cloned())
         .collect();
     fonts.font_data.retain(|name, _| referenced.contains(name));
+    fonts
+}
 
-    ctx.set_fonts(fonts);
+/// 注册 Inter（英文/数字）+ 系统微软雅黑（中文 Regular / Bold 分离）+ 内置思源黑体子集。
+/// 不整包加载 simsunb / seguisym / seguiemj 等大型系统兜底字体（合计约 25MB，双份驻留会吃掉 ~60MB），
+/// 符号与 Emoji 使用 egui 内置轻量字体兜底，字体字节通过 Cow::Borrowed 共享避免二次拷贝。
+pub fn install_fonts(ctx: &egui::Context) {
+    ctx.set_fonts(build_font_definitions());
     apply_visuals(ctx, active_theme());
+}
+
+#[cfg(test)]
+mod font_tests {
+    use super::*;
+
+    #[test]
+    fn font_definitions_are_lightweight_and_every_family_resolves() {
+        let fonts = build_font_definitions();
+        assert!(!fonts.font_data.contains_key("cjk-extb"));
+        assert!(!fonts.font_data.contains_key("sym-fallback"));
+        assert!(!fonts.font_data.contains_key("emoji-fallback"));
+        assert!(fonts.font_data.contains_key("inter"));
+        assert!(fonts.font_data.contains_key("noto-subset"));
+
+        for (family, chain) in &fonts.families {
+            assert!(!chain.is_empty(), "{family:?} font chain is empty");
+            for name in chain {
+                assert!(
+                    fonts.font_data.contains_key(name),
+                    "{family:?} references missing {name}"
+                );
+            }
+        }
+        for (name, data) in &fonts.font_data {
+            assert!(
+                matches!(data.font, std::borrow::Cow::Borrowed(_)),
+                "{name} must use borrowed bytes to avoid duplicate copies"
+            );
+        }
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(fonts);
+        ctx.begin_pass(egui::RawInput::default());
+        ctx.fonts_mut(|f| {
+            let g1 = f.layout(
+                "KakaView 中文 123 % !?".to_string(),
+                FontId::new(14.0, FontFamily::Proportional),
+                Color32::WHITE,
+                f32::INFINITY,
+            );
+            let g2 = f.layout(
+                "KakaView 中文粗体".to_string(),
+                FontId::new(14.0, fam_semibold()),
+                Color32::WHITE,
+                f32::INFINITY,
+            );
+            let g3 = f.layout(
+                "100.0%".to_string(),
+                FontId::new(14.0, MONO),
+                Color32::WHITE,
+                f32::INFINITY,
+            );
+            assert!(g1.size().x > 0.0 && g2.size().x > 0.0 && g3.size().x > 0.0);
+        });
+        let _ = ctx.end_pass();
+    }
 }
 
 pub fn frame_card() -> Frame {

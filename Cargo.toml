@@ -5,7 +5,7 @@ default-members = [".", "shell-thumb"]
 
 [package]
 name = "kakaview"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 description = "KakaView - fast and elegant image and design-file viewer for Windows"
 license = "MIT"

@@ -375,6 +375,123 @@ impl KakaViewApp {
 
     /// 指针是否落在实际可见的 UI 外壳（顶栏控件、文件胶囊、底部工具栏、左右抽屉）内。
     /// 各矩形由对应绘制函数按真实绘制区域写入 `ctx.data`，不存在时视为未遮挡。
+    fn handle_right_mouse(&mut self, ui: &mut Ui, rect: Rect) {
+        // ctx.input 持有 Context 写锁：闭包内若再调 ctx.data / ctx.memory 等会自死锁，
+        // 所以只把原始事件与指针状态取出来，判断逻辑放到锁外。
+        let (r_press_ev, r_release_ev, r_secondary_down, r_interact_pos) = ui.input(|i| {
+            let mut press_pos = None;
+            let mut release_pos = None;
+            for ev in &i.events {
+                if let egui::Event::PointerButton {
+                    button: egui::PointerButton::Secondary,
+                    pressed,
+                    pos,
+                    ..
+                } = ev
+                {
+                    if *pressed {
+                        press_pos = Some(*pos);
+                    } else {
+                        release_pos = Some(*pos);
+                    }
+                }
+            }
+            (
+                press_pos,
+                release_pos,
+                i.pointer.button_down(egui::PointerButton::Secondary),
+                i.pointer.interact_pos(),
+            )
+        });
+        let r_up_ev = r_release_ev.is_some();
+        let mut r_drag_ev = false;
+        if let Some(pos) = r_press_ev {
+            let over_chrome = self.point_over_ui_chrome(ui.ctx(), pos)
+                || self.point_over_legacy_toolbar_zone(pos, rect);
+            self.rbtn_press_pos = if over_chrome { None } else { Some(pos) };
+            self.rbtn_press_window_pos = self.map_canvas_to_window(pos);
+            self.rbtn_moved = false;
+            self.rbtn_max_dist = 0.0;
+        }
+        if let Some(pos) = r_release_ev {
+            if let Some(o) = self.rbtn_press_pos {
+                self.rbtn_max_dist = self.rbtn_max_dist.max((pos - o).length());
+            }
+        }
+        if r_secondary_down {
+            if let (Some(o), Some(cur)) = (self.rbtn_press_pos, r_interact_pos) {
+                let dist = (cur - o).length();
+                self.rbtn_max_dist = self.rbtn_max_dist.max(dist);
+                if dist > 6.0 {
+                    r_drag_ev = true;
+                }
+            }
+        }
+        if r_secondary_down || self.rbtn_press_pos.is_some() {
+            if r_drag_ev {
+                self.rbtn_moved = true;
+            }
+            self.st.lift_active = false;
+        }
+        if r_drag_ev
+            && r_secondary_down
+            && self.rbtn_press_pos.is_some()
+            && !self.modal_open()
+        {
+            let d = ui.input(|i| i.pointer.delta());
+            if d.length_sq() > 0.0 {
+                self.st.pan_by_delta(d);
+                self.st.panning_active = true;
+                ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+            }
+        }
+        if r_up_ev {
+            let origin = self.rbtn_press_pos.take();
+            let was_moved = self.rbtn_moved || self.rbtn_max_dist >= 6.0;
+            self.rbtn_moved = false;
+            self.rbtn_max_dist = 0.0;
+            self.st.panning_active = false;
+            if !was_moved {
+                let release_win = self.map_canvas_to_window(ui.input(|i| {
+                    i.pointer
+                        .interact_pos()
+                        .unwrap_or_else(|| origin.unwrap_or(rect.center()))
+                }));
+                if let Some(p) = origin {
+                    if let Some(pw) = self.rbtn_press_window_pos {
+                        if let Some(rw) = release_win {
+                            let near_toolbar = toolbar_bar_near_point(self, p, rect)
+                                || self.point_over_legacy_toolbar_zone(p, rect);
+                            let over_ui_chrome = self.point_over_ui_chrome(ui.ctx(), p);
+                            let over_drawer = ui.ctx().data(|d| {
+                                d.get_temp::<Vec<egui::Rect>>(Id::new("kv-drawer-rects"))
+                                    .unwrap_or_default()
+                                    .iter()
+                                    .any(|r| r.expand(2.0).contains(p))
+                            });
+                            let over_overlay = ui
+                                .ctx()
+                                .layer_id_at(p)
+                                .is_some_and(|l| l != ui.layer_id());
+                            if rect.contains(p)
+                                && !near_toolbar
+                                && !over_ui_chrome
+                                && !over_drawer
+                                && !over_overlay
+                                && (rw - pw).length() < 6.0
+                                && !self.st.suppress_drag_until_release
+                                && !self.modal_open()
+                            {
+                                self.canvas_ctx_menu_open = true;
+                                self.ctx_menu_pos = p;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn point_over_ui_chrome(&self, ctx: &egui::Context, p: Pos2) -> bool {
         const RECT_KEYS: [&str; 5] = [
             "kv-toolbar-rect",
@@ -570,112 +687,7 @@ impl KakaViewApp {
         let lbtn_phys_down = windows_lbutton_down();
         let primary_down = ui.input(|i| i.pointer.primary_down());
         let middle_down = ui.input(|i| i.pointer.button_down(egui::PointerButton::Middle));
-        let (r_down_ev, r_up_ev, r_drag_ev) = ui.input(|i| {
-            let mut d = false;
-            let mut u = false;
-            let mut moved = false;
-            for ev in &i.events {
-                if let egui::Event::PointerButton {
-                    button: egui::PointerButton::Secondary,
-                    pressed,
-                    pos,
-                    ..
-                } = ev
-                {
-                    if *pressed {
-                        d = true;
-                        let over_chrome = self.point_over_ui_chrome(ui.ctx(), *pos)
-                            || self.point_over_legacy_toolbar_zone(*pos, rect);
-                        self.rbtn_press_pos = if over_chrome { None } else { Some(*pos) };
-                        self.rbtn_press_window_pos = self.map_canvas_to_window(*pos);
-                        self.rbtn_moved = false;
-                        self.rbtn_max_dist = 0.0;
-                    } else {
-                        u = true;
-                        if let (Some(o), Some(rel)) = (self.rbtn_press_pos, Some(*pos)) {
-                            self.rbtn_max_dist = self.rbtn_max_dist.max((rel - o).length());
-                        }
-                    }
-                }
-            }
-            if i.pointer.button_down(egui::PointerButton::Secondary) {
-                if let (Some(o), Some(cur)) = (self.rbtn_press_pos, i.pointer.interact_pos()) {
-                    let dist = (cur - o).length();
-                    self.rbtn_max_dist = self.rbtn_max_dist.max(dist);
-                    if dist > 6.0 {
-                        moved = true;
-                    }
-                }
-            }
-            (d, u, moved)
-        });
-        let _ = r_down_ev;
-        if ui.input(|i| i.pointer.button_down(egui::PointerButton::Secondary))
-            || self.rbtn_press_pos.is_some()
-        {
-            if r_drag_ev {
-                self.rbtn_moved = true;
-            }
-            self.st.lift_active = false;
-        }
-        if r_drag_ev
-            && ui.input(|i| {
-                i.pointer.button_down(egui::PointerButton::Secondary)
-                    && !i.pointer.primary_down()
-                    && !i.pointer.button_down(egui::PointerButton::Middle)
-            })
-            && self.rbtn_press_pos.is_some()
-            && !self.modal_open()
-        {
-            let d = ui.input(|i| i.pointer.delta());
-            if d.length_sq() > 0.0 {
-                self.st.pan_by_delta(d);
-                self.st.panning_active = true;
-                ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
-            }
-        }
-        if r_up_ev {
-            let origin = self.rbtn_press_pos.take();
-            let was_moved = self.rbtn_moved || self.rbtn_max_dist >= 6.0;
-            self.rbtn_moved = false;
-            self.rbtn_max_dist = 0.0;
-            self.st.panning_active = false;
-            if !was_moved {
-                let release_win = self.map_canvas_to_window(ui.input(|i| {
-                    i.pointer
-                        .interact_pos()
-                        .unwrap_or_else(|| origin.unwrap_or(rect.center()))
-                }));
-                if let Some(p) = origin {
-                    if let Some(pw) = self.rbtn_press_window_pos {
-                        if let Some(rw) = release_win {
-                            let near_toolbar = toolbar_bar_near_point(self, p, rect)
-                                || self.point_over_legacy_toolbar_zone(p, rect);
-                            let over_ui_chrome = self.point_over_ui_chrome(ui.ctx(), p);
-                            let over_drawer = ui.ctx().data(|d| {
-                                d.get_temp::<Vec<egui::Rect>>(Id::new("kv-drawer-rects"))
-                                    .unwrap_or_default()
-                                    .iter()
-                                    .any(|r| r.expand(2.0).contains(p))
-                            });
-                            let over_overlay = ui.ctx().layer_id_at(p).is_some_and(|l| l != ui.layer_id());
-                            if rect.contains(p)
-                                && !near_toolbar
-                                && !over_ui_chrome
-                                && !over_drawer
-                                && !over_overlay
-                                && (rw - pw).length() < 6.0
-                                && !self.st.suppress_drag_until_release
-                                && !self.modal_open()
-                            {
-                                self.canvas_ctx_menu_open = true;
-                                self.ctx_menu_pos = p;
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        self.handle_right_mouse(ui, rect);
 
         // 右键菜单（仅短按右键弹出，右键拖动平移不弹）
         widgets::mark_ctx_menu_open(ui.ctx(), self.canvas_ctx_menu_open);
@@ -4373,5 +4385,186 @@ mod escape_tests {
             ..l
         };
         assert_eq!(choose_esc_action(l_with_open_modal), EscAction::CancelPngExport);
+    }
+}
+
+#[cfg(test)]
+mod right_click_tests {
+    use super::*;
+
+    fn test_app() -> KakaViewApp {
+        let mut st = ViewerState::new(config::AppConfig::default());
+        st.toolbar_pinned = false;
+        st.lift_active = true;
+        KakaViewApp {
+            st,
+            hwnd: None,
+            ambient: ambient::AmbientBg::new(),
+            brand_tex: None,
+            fullscreen: false,
+            maximized: false,
+            last_canvas_rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0)),
+            fit_factor: 1.0,
+            drop_active: false,
+            ipc_rx: std::sync::mpsc::channel().1,
+            assoc_open: false,
+            settings_open: false,
+            about_open: false,
+            assoc_confirm_unreg: false,
+            assoc_stats_cache: None,
+            raw_press_pos: None,
+            pan_last_pos: None,
+            toolbar_active_until: 0.0,
+            toolbar_hovered_last: false,
+            toolbar_wait_for_pointer_move: false,
+            toolbar_wait_pointer_pos: None,
+            toolbar_last_path: None,
+            rbtn_press_pos: None,
+            rbtn_press_window_pos: None,
+            rbtn_moved: false,
+            rbtn_max_dist: 0.0,
+            canvas_ctx_menu_open: false,
+            ctx_menu_pos: pos2(0.0, 0.0),
+            thumb_scroll_x: 0.0,
+            cached_file_meta: None,
+            cached_exif: None,
+            recents_probe: None,
+            tag_edit_path: None,
+            tag_edit_text: String::new(),
+            last_time_s: 0.0,
+            clean_mode: false,
+            isolated: true,
+            last_saved_rect: None,
+            last_saved_at: Instant::now(),
+            space_press_start: None,
+            last_wheel_nav: None,
+            space_used_for_pan: false,
+            window_on_top: false,
+            last_window_title: String::new(),
+            applied_window_on_top: true,
+            last_fullscreen_for_level: false,
+            ui_frames_drawn: 1,
+            pending_dblclick: None,
+            loading_press_track: None,
+            last_pointer_move_time: Instant::now(),
+            cursor_hidden_by_app: false,
+            update: kakaview_core::updater::UpdateUi::new(),
+            update_notified: false,
+            qa: None,
+        }
+    }
+
+    fn btn_ev(pos: Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[derive(Debug)]
+    struct RightClickOutcome {
+        canvas_ctx_menu_open: bool,
+        ctx_menu_pos: Pos2,
+        rbtn_press_pos: Option<Pos2>,
+        panning_active: bool,
+        lift_active: bool,
+    }
+
+    fn run_frames(frames: Vec<Vec<egui::Event>>, rect: Rect) -> RightClickOutcome {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut app = test_app();
+            let ctx = egui::Context::default();
+            install_fonts(&ctx);
+            theme::apply_visuals(&ctx, config::UiTheme::Light);
+            for evs in frames {
+                let mut raw = egui::RawInput {
+                    screen_rect: Some(rect),
+                    ..Default::default()
+                };
+                raw.events = evs;
+                raw.time = Some(ctx.input(|i| i.time) + 0.05);
+                let _ = ctx.run_ui(raw, |root_ui| {
+                    egui::CentralPanel::default().show(root_ui, |ui| {
+                        let ui_rect = ui.max_rect();
+                        app.handle_right_mouse(ui, ui_rect);
+                    });
+                });
+            }
+            let _ = tx.send(RightClickOutcome {
+                canvas_ctx_menu_open: app.canvas_ctx_menu_open,
+                ctx_menu_pos: app.ctx_menu_pos,
+                rbtn_press_pos: app.rbtn_press_pos,
+                panning_active: app.st.panning_active,
+                lift_active: app.st.lift_active,
+            });
+        });
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("右键处理超时：疑似在 ctx.input 闭包内重入调用了 ctx（锁自死锁）")
+    }
+
+    #[test]
+    fn short_right_click_on_canvas_opens_menu_without_deadlock() {
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+        let p = pos2(600.0, 400.0);
+        let app = run_frames(
+            vec![
+                vec![egui::Event::PointerMoved(p), btn_ev(p, true)],
+                vec![egui::Event::PointerMoved(p), btn_ev(p, false)],
+            ],
+            rect,
+        );
+        assert!(app.canvas_ctx_menu_open, "短按右键必须打开画布右键菜单");
+        assert_eq!(app.ctx_menu_pos, p);
+        assert!(app.rbtn_press_pos.is_none());
+    }
+
+    #[test]
+    fn right_click_on_chrome_does_not_open_menu_and_does_not_deadlock() {
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+        // 顶栏（y=20 < top_overlay_top 54）
+        let p_top = pos2(640.0, 20.0);
+        let app = run_frames(
+            vec![
+                vec![egui::Event::PointerMoved(p_top), btn_ev(p_top, true)],
+                vec![egui::Event::PointerMoved(p_top), btn_ev(p_top, false)],
+            ],
+            rect,
+        );
+        assert!(!app.canvas_ctx_menu_open);
+        assert!(app.rbtn_press_pos.is_none());
+    }
+
+    #[test]
+    fn right_drag_pans_without_opening_menu() {
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+        let p0 = pos2(600.0, 400.0);
+        let p1 = pos2(640.0, 430.0);
+        let app = run_frames(
+            vec![
+                vec![egui::Event::PointerMoved(p0), btn_ev(p0, true)],
+                vec![egui::Event::PointerMoved(p1)],
+                vec![egui::Event::PointerMoved(p1), btn_ev(p1, false)],
+            ],
+            rect,
+        );
+        assert!(!app.canvas_ctx_menu_open, "右键拖动平移后松开不应弹菜单");
+        assert!(app.rbtn_press_pos.is_none());
+        assert!(!app.lift_active);
+        assert!(!app.panning_active);
+    }
+
+    #[test]
+    fn repeated_right_clicks_with_ctx_data_reads_do_not_deadlock() {
+        let mut frames = Vec::new();
+        for i in 0..20 {
+            let p = if i % 2 == 0 { pos2(600.0, 400.0) } else { pos2(640.0, 420.0) };
+            frames.push(vec![egui::Event::PointerMoved(p), btn_ev(p, true)]);
+            frames.push(vec![egui::Event::PointerMoved(p), btn_ev(p, false)]);
+        }
+        let app = run_frames(frames, Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0)));
+        assert!(app.canvas_ctx_menu_open);
     }
 }

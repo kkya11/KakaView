@@ -2,7 +2,7 @@
 ; Build via scripts/package-installer.ps1 (produces dist/KakaView-Setup-<version>.exe)
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.0"
+  #define MyAppVersion "1.0.1"
 #endif
 #ifndef StageDir
   #define StageDir "..\dist\KakaView"
