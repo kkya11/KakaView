@@ -1,0 +1,22 @@
+# 构建产物
+/target/
+
+# 打包产物（每次 package.ps1 都会重生成）
+/dist/
+
+# 验收截图（每次跑 capture.ps1 都会变）
+/qa-shots/audit/
+
+# 第三方运行时二进制（体积大、随 release 重新嵌入）
+/assets/gs/
+/assets/pdfium.dll
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+desktop.ini
+
+# Rust
+**/*.rs.bk

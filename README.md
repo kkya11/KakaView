@@ -1,0 +1,141 @@
+# KakaView
+
+Windows 上的原生看图与设计文件查看器。基于 Rust + eframe / egui + OpenGL 自绘界面，支持常见图片、动图、相机 RAW，以及 PSD / PSB / AI / PDF / EPS 设计文档预览和图层浏览。
+
+项目仓库：<https://github.com/kkya11/KakaView>
+
+## 下载安装
+
+前往 [Releases](https://github.com/kkya11/KakaView/releases/latest) 下载最新版本：
+
+- **安装程序（推荐）**：下载 `KakaView-Setup-<版本>.exe` 双击安装。
+  - 默认安装到 `%LOCALAPPDATA%\Programs\KakaView`，安装程序本身不需要管理员权限。
+  - 自动创建桌面与开始菜单快捷方式，注册“打开方式”和右键“用 KakaView 查看”菜单（不会强行篡改系统默认看图软件）。
+  - 安装时默认勾选「启用资源管理器缩略图」，仅这一项会请求一次 UAC 管理员授权，也可稍后在设置里开关。
+  - 通过 Windows「设置 → 应用 → 安装的应用」或开始菜单「卸载 KakaView」卸载。
+- **绿色便携包**：下载 `KakaView-<版本>.zip`，完整解压到非系统目录后运行 `kakaview.exe`。
+  - 解压目录里的 `install-KakaView.bat` / `uninstall-KakaView.bat` 提供便携模式的安装与卸载。
+  - 请不要只单独拷走 `kakaview.exe`：PDF / AI / EPS 预览依赖同目录下的 `assets` 文件夹。
+
+### 自动更新
+
+通过安装程序安装后，软件默认在启动时从本仓库的 GitHub Releases 自动检查新版本。发现新版本时会提示你，点击下载后会校验 SHA-256 与文件大小，确认无误后静默覆盖安装并自动重新打开软件。你可以在「设置 → 更新」里关闭启动时自动检查，或随时手动点击「检查更新…」。
+
+绿色便携包用户也可使用「检查更新…」下载并覆盖安装到本机。
+
+## 支持的格式
+
+| 格式 | 说明 |
+|---|---|
+| JPG / PNG / GIF（含动图）/ BMP / WebP（含动图）/ TIFF（含多页）/ ICO / SVG / TGA / QOI / HDR / EXR / DDS / PNM 等 | 程序内置解码 |
+| PSD / PSB | 内置解码，支持图层与图层组浏览、展开/收起、单层或整组勾选叠加查看 |
+| PDF / 新版 AI | 内置 `pdfium.dll` 多页瓦片渲染，支持加密 PDF 密码输入、放大高清重渲染 |
+| 老版 AI / EPS | 内置便携版 Ghostscript 渲染 |
+| 相机 RAW（CR2/CR3/NEF/ARW/DNG 等）、HEIC / HEIF / AVIF | 依赖 Windows 系统已安装的 WIC 解码扩展（可从微软商店安装 Raw Image Extension、HEIF Image Extensions、AV1 Video Extension） |
+| 资源管理器缩略图 | 支持 PSD / PSB / AI / PDF / EPS / SVG / TIFF（由独立组件 `kakaview_thumb.dll` 提供，需管理员权限注册到系统） |
+
+## 常用快捷键
+
+| 操作 | 按键 |
+|---|---|
+| 打开文件 / 文件夹 | `Ctrl+O`，或直接拖入窗口、`Ctrl+V` 粘贴 |
+| 上一张 / 下一张 | `←` / `→`（多页 PDF 内先翻页，页尾再切文件；`Ctrl+→` / `Ctrl+←` 强制切文件） |
+| 文档内翻页 / 跳页 | `PageUp` / `PageDown`；`G` 输入页码跳转 |
+| 首页 / 末页 | `Home` / `End` |
+| 缩放 | 滚轮；`+` / `−`；`0` 或 `F` 适应窗口；`1` 实际大小 100% |
+| 1:1 实际大小 | 双击图片：以双击处为中心放大到 100%，再次双击恢复适应窗口 |
+| 平移 | 左键拖动，或按住空格 / 右键 / 中键拖动 |
+| 拎起图片（拖进 PS 或桌面） | 平移优先下按住不动约 0.4 秒再拖 |
+| 锁定缩放 | `Ctrl+K` |
+| 鹰眼导航 | `Ctrl+B` |
+| 旋转 / 翻转 | `R` 右旋 / `L`（或 `Shift+R`）左旋；`H` / `V` 水平或垂直翻转 |
+| 保存旋转到原文件 | `S`（限静态 JPG/PNG/BMP/WebP；保留 EXIF/GPS/ICC，可 `Ctrl+Z` 撤销） |
+| 导出图片 | `Ctrl+S` 导出 PNG；`Ctrl+Shift+S` 导出 JPG；菜单支持 WebP、批量导出 |
+| 缩略图 / 信息面板 | `B` 或 `Ctrl+T` / `I`；`Ctrl+Shift+F` 打开缩略图并聚焦搜索 |
+| 多选与批量操作 | 缩略图 `Ctrl` 点选、`Shift` 范围选、`Ctrl+A` 全选；支持批量收藏、导出、删除 |
+| 收藏 | `Ctrl+D` |
+| 删除与撤销 | `Delete` 移入回收站；`Ctrl+Z` 撤销删除、重命名或覆盖保存 |
+| 重命名 / 刷新列表 | `F2` / `Ctrl+R` |
+| 复制图片 / 路径 / 文件 | `Ctrl+C` 复制图片；`Ctrl+Shift+C` 复制路径；右键菜单可复制文件本体 |
+| 在 Photoshop 中打开 | `P`（可用环境变量 `KAKAVIEW_PHOTOSHOP_EXE` 指定 `Photoshop.exe` 路径） |
+| 在新窗口打开 | `N` 或右键菜单「在新窗口打开」 |
+| 全屏 / 纯净看图 | `F11` 或 `Enter` / `Shift+H` |
+| 幻灯片放映 | `F5`（`Esc` 停止） |
+| 全部快捷键帮助 | `/` 或 `?` 或 `F1` |
+
+`Esc` 逐层退出：关闭弹窗/菜单 → 退出文字输入 → 停止放映 → 退出纯净/全屏 → 收起侧栏面板 → 关闭窗口（可在设置改为返回首页）。
+
+## 已知限制
+
+- 界面目前仅提供简体中文，暂无多语言切换。
+- PSD / PSB 图层面板的叠加预览使用普通 alpha 混合，不包含 Photoshop 混合模式、调整图层、矢量蒙版与填充不透明度；最终精细效果请以 Photoshop 为准。超大 PSD（≥256MB 或超像素阈值）走快速合成预览时不加载图层面板。
+- AI（PDF 兼容格式）暂不提供图层列表 / 单层显示（PDFium 不提供 OCG 图层接口）。
+- ICC 色彩管理目前仅对嵌入的 RGB profile 自动转换到 sRGB；CMYK / 灰度印刷配置文件暂不做自动转换。
+- JPG 旋转保存回原文件采用高质量重编码（质量 98%）并保留原 EXIF/GPS/ICC，未使用无损 jpegtran 旋转；覆盖前会自动备份，可用 `Ctrl+Z` 撤销。
+- 相机 RAW 与 HEIC / AVIF 依赖系统 WIC 解码扩展，未安装对应扩展的系统可能无法解码。
+
+## 从源码构建
+
+### 环境要求
+
+- Windows 10 / 11（64 位）
+- Rust 工具链（edition 2024，建议通过 [rustup](https://rustup.rs/) 安装 stable）
+- 打包安装程序需要额外安装 Inno Setup 6：`winget install --id JRSoftware.InnoSetup --exact --scope user`
+
+### 编译与运行
+
+```powershell
+cargo build --release --bin kakaview
+cargo run --release
+```
+
+### 打包
+
+```powershell
+# 生成绿色便携包 dist\KakaView-<版本>.zip 与暂存目录 dist\KakaView\
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package.ps1
+
+# 在便携包基础上生成 Inno Setup 安装程序 dist\KakaView-Setup-<版本>.exe 与更新清单 dist\latest.json
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package-installer.ps1
+```
+
+打包脚本会自动处理第三方运行时依赖：
+- 如果 `assets\pdfium.dll` 或 `assets\gs\` 不存在，脚本会自动从官方发布页下载 PDFium（`bblanchon/pdfium-binaries`）和 Ghostscript 10.08.1，解压缓存在 `dist\.deps\`（不进 Git），不会修改 `assets\` 目录内容。
+- 如果系统未安装 7-Zip，脚本会自动下载官方 7-Zip（`ip7z/7zip`）到 `dist\.deps\tools\` 用于解包 Ghostscript 安装程序。
+- 打包时会嵌入应用图标、版本信息和 DPI 清单，并裁剪暂存区中的 Ghostscript 非必要文件、核对所有许可证文件与第三方声明。
+
+## 测试
+
+```powershell
+# 编译检查（要求 0 警告）与全部单元测试
+cargo check --all-targets
+cargo test --all-targets
+
+# 1:1 像素精确度端到端回归（需 Python 3 + Pillow + numpy；运行时会弹出真实窗口，期间请勿切换窗口焦点）
+cargo build --release --bin kakaview
+python -X utf8 qa-shots/verify_1to1_e2e.py
+python -X utf8 qa-shots/verify_1to1_stress.py
+```
+
+如需指定测试用的大图样本，可设置环境变量 `KAKAVIEW_TEST_BIG_PNG` 指向一张大尺寸 PNG；未设置时测试脚本会自动生成合成大图。被测程序路径可用 `KAKAVIEW_EXE` 指定。
+
+## 目录结构
+
+| 路径 | 内容 |
+|---|---|
+| `src\` | 主程序源码（`main.rs` 主循环与画布交互，`state.rs` 状态管理，`view_engine.rs` 瓦片调度与纹理缓存，`decode.rs` 解码等） |
+| `src\updater.rs` | 应用内检查更新、下载、SHA-256 校验与安装重启 |
+| `shell-thumb\` | 资源管理器缩略图 COM 组件（独立 workspace 成员，产物为 `kakaview_thumb.dll`） |
+| `assets\` | 字体、图标、应用图标、AI procset、示例图与第三方许可证文本 |
+| `installer\` | Inno Setup 安装脚本 `kakaview.iss` 与简体中文语言文件 |
+| `scripts\` | `package.ps1`（便携包打包）与 `package-installer.ps1`（安装程序与更新清单生成） |
+| `qa-shots\` | 截图与 1:1 像素回归测试脚本 |
+
+## 参与贡献
+
+欢迎提交 Issue 反馈问题或提出建议。如果要提交代码改动，请先阅读 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
+## 开源许可与第三方组件
+
+- KakaView 自有源码采用 [MIT License](LICENSE) 开源。
+- 第三方组件许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)：其中 Ghostscript 采用 **GNU AGPLv3**（作为独立子进程调用，其许可条款独立于 KakaView 的 MIT 许可）；PDFium 采用 BSD-3-Clause；Inter 与 Noto Sans SC 字体采用 SIL OFL 1.1；Lucide 图标采用 ISC 许可。

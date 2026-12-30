@@ -1,0 +1,14 @@
+pdfium-render (Rust binding crate for PDFium)
+Repository: https://github.com/ajrcarey/pdfium-render
+Author: Alastair Carey <alastair@alastaircarey.com>
+
+Licensed under either of
+
+* Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
+* MIT License (http://opensource.org/licenses/MIT)
+
+at your option.
+
+KakaView uses this crate under the MIT License. For MIT License text, see the
+project root LICENSE file. For Apache License 2.0 text, see PDFium's
+LICENSE-PDFium.txt (which includes the full Apache License 2.0 text).
