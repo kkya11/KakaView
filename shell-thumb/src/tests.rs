@@ -486,3 +486,53 @@ fn registered_clsid_instantiates_via_registry() {
 }
 
 
+
+fn stream_thumb_hbitmap(stream_bytes: &[u8], cx: u32) -> (Vec<[u8; 4]>, i32, i32) {
+    let stream = unsafe { SHCreateMemStream(Some(stream_bytes)) }.unwrap();
+    let provider = make_thumb();
+    let init: IInitializeWithStream = provider.cast().unwrap();
+    unsafe { init.Initialize(&stream, STGM_READ.0 as u32).unwrap() };
+    let mut hbmp = HBITMAP::default();
+    let mut alpha = WTS_ALPHATYPE(0);
+    unsafe { provider.GetThumbnail(cx, &mut hbmp, &mut alpha).unwrap() };
+    let (bw, bh) = check_hbitmap(hbmp);
+    let pixels = read_hbitmap_pixels(hbmp, bw, bh);
+    unsafe { let _ = DeleteObject(HGDIOBJ(hbmp.0)); }
+    drop(init);
+    drop(provider);
+    drop(stream);
+    (pixels, bw, bh)
+}
+
+#[test]
+fn explorer_style_memory_streams_carry_accurate_badges() {
+    let _guard = lock_com_tests();
+    init_com();
+
+    let psd_bytes = synthetic_psd_bytes();
+    let mut psb_bytes = psd_bytes.clone();
+    psb_bytes[4] = 0;
+    psb_bytes[5] = 2;
+
+    let (px_psd, w1, h1) = stream_thumb_hbitmap(&psd_bytes, 128);
+    let (px_psb, w2, h2) = stream_thumb_hbitmap(&psb_bytes, 128);
+    assert_eq!((w1, h1), (w2, h2));
+    assert_ne!(px_psd, px_psb, "Anonymous stream PSD vs PSB must have different badges");
+    assert!(px_psd.iter().any(|c| c[0] > 245 && c[1] > 245 && c[2] > 245));
+
+    let pdf_bytes = synthetic_pdf_bytes();
+    let mut ai_pdf_bytes = pdf_bytes.clone();
+    ai_pdf_bytes.extend_from_slice(b"\n% XMP meta http://ns.adobe.com/illustrator/1.0/\n");
+    let (px_pdf, _, _) = stream_thumb_hbitmap(&pdf_bytes, 128);
+    let (px_ai_pdf, _, _) = stream_thumb_hbitmap(&ai_pdf_bytes, 128);
+    assert_ne!(px_pdf, px_ai_pdf, "Anonymous PDF vs PDF-compatible AI must have different badges");
+
+    let (px_ai7, _, _) = stream_thumb_hbitmap(&synthetic_ai7_bytes(), 128);
+    assert!(px_ai7.iter().any(|c| c[0] > 245 && c[1] > 245 && c[2] > 245));
+
+    let svg_bytes = b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"64\" height=\"32\"><rect width=\"64\" height=\"32\" fill=\"#cc4422\"/></svg>";
+    let (px_svg, _, _) = stream_thumb_hbitmap(svg_bytes, 128);
+    assert!(px_svg.iter().any(|c| c[0] > 245 && c[1] > 245 && c[2] > 245));
+
+
+}

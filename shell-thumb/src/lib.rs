@@ -18,7 +18,9 @@ use windows::Win32::Foundation::{CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATIO
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS, DeleteObject, HBITMAP, HGDIOBJ,
 };
-use windows::Win32::System::Com::{IClassFactory, IClassFactory_Impl, IStream};
+use windows::Win32::System::Com::{
+    CoTaskMemFree, IClassFactory, IClassFactory_Impl, IStream, STATFLAG_DEFAULT, STATSTG,
+};
 use windows::Win32::UI::Shell::{
     IInitializeWithItem, IInitializeWithItem_Impl, IThumbnailProvider, IThumbnailProvider_Impl,
     SIGDN_FILESYSPATH, WTSAT_ARGB, WTSAT_RGB, WTS_ALPHATYPE,
@@ -149,14 +151,82 @@ fn trim_bom_and_space(mut bytes: &[u8]) -> &[u8] {
     bytes
 }
 
+fn stream_name_ext(stream: &IStream) -> Option<String> {
+    unsafe {
+        let mut stat: STATSTG = std::mem::zeroed();
+        stream.Stat(&mut stat, STATFLAG_DEFAULT).ok()?;
+        let pwcs = stat.pwcsName;
+        let name = if pwcs.is_null() {
+            None
+        } else {
+            pwcs.to_string().ok()
+        };
+        if !pwcs.is_null() {
+            CoTaskMemFree(Some(pwcs.0.cast()));
+        }
+        let name = name?;
+        let path = std::path::Path::new(&name);
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .filter(|e| !e.is_empty())
+    }
+}
+
+fn contains_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+fn stream_badge_label(
+    stream: &IStream,
+    reader: &input::Reader,
+    head: &[u8],
+) -> Option<&'static str> {
+    if let Some(ext) = stream_name_ext(stream)
+        && let Some(label) = badge::badge_text_for_ext(&ext)
+    {
+        return Some(label);
+    }
+    if head.starts_with(b"8BPS") {
+        let version = head.get(4..6).unwrap_or(&[0, 1]);
+        return if version == [0, 2] { Some("PSB") } else { Some("PSD") };
+    }
+    if head.windows(5).take(1024).any(|w| w == b"%PDF-") {
+        let head_window = reader.read_slice(0, reader.len().min(64 * 1024)).unwrap_or_default();
+        let tail_offset = reader.len().saturating_sub(64 * 1024);
+        let tail_window = reader
+            .read_slice(tail_offset, reader.len() - tail_offset)
+            .unwrap_or_default();
+        let is_ai = contains_ci(&head_window, b"illustrator") || contains_ci(&tail_window, b"illustrator");
+        return if is_ai { Some("AI") } else { Some("PDF") };
+    }
+    if head.starts_with(b"II*\x00") || head.starts_with(b"MM\x00*") {
+        return Some("TIFF");
+    }
+    if looks_like_postscript(head) {
+        return if contains_ci(head, b"illustrator") { Some("AI") } else { Some("EPS") };
+    }
+    if looks_like_svg(head) {
+        return Some("SVG");
+    }
+    None
+}
+
 fn thumbnail_stream(stream: &IStream, edge: u32) -> Option<(RgbaImage, bool)> {
     let source = Source::Stream(stream.clone());
-    let scaled = |img: RgbaImage| {
-        let a = has_alpha(&img);
-        (psd::fit_thumbnail(&img, edge), a)
-    };
     let reader = input::Reader::from_stream(stream)?;
     let head = reader.read_slice(0, reader.len().min(4096))?;
+    let label = stream_badge_label(stream, &reader, &head);
+    let scaled = move |img: RgbaImage| {
+        let mut img = psd::fit_thumbnail(&img, edge);
+        if let Some(label) = label {
+            badge::apply_badge(&mut img, label);
+        }
+        let a = has_alpha(&img);
+        (img, a)
+    };
     if head.starts_with(b"8BPS") {
         return psd::thumbnail(&source).map(scaled);
     }

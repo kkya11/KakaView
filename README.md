@@ -32,7 +32,7 @@ Windows 上的原生看图与设计文件查看器。基于 Rust + eframe / egui
 | PDF / 新版 AI | 内置 `pdfium.dll` 多页瓦片渲染，支持加密 PDF 密码输入、放大高清重渲染 |
 | 老版 AI / EPS | 内置便携版 Ghostscript 渲染 |
 | 相机 RAW（CR2/CR3/NEF/ARW/DNG 等）、HEIC / HEIF / AVIF | 依赖 Windows 系统已安装的 WIC 解码扩展（可从微软商店安装 Raw Image Extension、HEIF Image Extensions、AV1 Video Extension） |
-| 资源管理器缩略图 | 支持 PSD / PSB / AI / PDF / EPS / SVG / TIFF（缩略图左下角带格式角标以区分格式；由独立组件 `kakaview_thumb.dll` 提供，需管理员权限注册到系统） |
+| 资源管理器缩略图 | 支持 PSD / PSB / AI / PDF / EPS / SVG / TIFF（缩略图左下角带格式角标以区分格式，Windows 文件流与文件路径两种加载方式均生效；由独立组件 `kakaview_thumb.dll` 提供，需管理员权限注册到系统） |
 
 ## 常用快捷键
 
