@@ -333,6 +333,21 @@ impl PoolState {
         }
     }
 
+    fn prune_queued_thumbs(&mut self, keep: impl Fn(&Path, usize) -> bool) {
+        self.jobs.retain(|job| {
+            let JobKey::Thumb { path, page } = &job.key else {
+                return true;
+            };
+            if keep(path, *page) {
+                return true;
+            }
+            if self.pending.get(&job.key) == Some(&job.stamp) {
+                self.pending.remove(&job.key);
+            }
+            false
+        });
+    }
+
     fn cancel_path_jobs(&mut self, path: &Path) {
         let norm = crate::state::norm_key(path);
         let victims: Vec<JobKey> = self
@@ -537,6 +552,15 @@ impl DecodePool {
             .lock()
             .unwrap()
             .retain_jobs(|key| !key.is_full() || Some(key) == current);
+    }
+
+    /// 只清理尚未出队的过期文件缩略图任务；在飞 Thumb 保留 pending 继续跑完。
+    pub fn prune_queued_thumbs(&self, keep: impl Fn(&Path, usize) -> bool) {
+        self.queue
+            .0
+            .lock()
+            .unwrap()
+            .prune_queued_thumbs(keep);
     }
 
     /// 测试专用：向解码池结果队列投递一个已完成结果（走真实 `drain()` 与 stamp 过滤）。
@@ -923,7 +947,7 @@ fn run_job(
             let res = if let Some(indices) = pub_layers.as_ref().filter(|indices| !indices.is_empty())
                 && layer.is_none()
             {
-                decode::decode_psd_layers_composite(path, indices, &is_wanted)
+                decode::decode_psd_layers_composite_bounded(path, indices, Some(3200), &is_wanted)
             } else if pdf_like && source_size >= 32 * 1024 * 1024 {
                 decode::decode_pdf_progressive(
                     path,
@@ -1147,6 +1171,44 @@ mod tests {
         assert!(!state.finish_job(&running_full), "被取消的 Full 不投递旧结果");
         assert!(!state.pending.contains_key(&running_full.key));
         assert_eq!(state.full_running, 0);
+        assert!(state.finish_job(&running_thumb));
+        assert_eq!(state.bg_running, 0);
+    }
+
+    #[test]
+    fn prune_queued_thumbs_drops_stale_queued_but_keeps_running_and_current() {
+        let mut state = PoolState::default();
+        let stale = thumb_job("stale.png", 1, 1);
+        let current = thumb_job("current.png", 1, 2);
+        let layer_thumb = Job {
+            key: JobKey::LayerThumb {
+                path: PathBuf::from("a.psd"),
+                layer: 0,
+            },
+            priority: 2,
+            stamp: 3,
+            prefetch: false,
+        };
+        for job in [&stale, &current, &layer_thumb] {
+            state.pending.insert(job.key.clone(), job.stamp);
+            state.jobs.push_back(Job {
+                key: job.key.clone(),
+                priority: job.priority,
+                stamp: job.stamp,
+                prefetch: job.prefetch,
+            });
+        }
+        let running_thumb = thumb_job("running.png", 3, 4);
+        state.pending.insert(running_thumb.key.clone(), running_thumb.stamp);
+        state.bg_running = 1;
+
+        state.prune_queued_thumbs(|path, _| path == Path::new("current.png"));
+
+        assert_eq!(state.jobs.len(), 2);
+        assert!(!state.pending.contains_key(&stale.key));
+        assert!(state.pending.contains_key(&current.key));
+        assert!(state.pending.contains_key(&layer_thumb.key));
+        assert!(state.is_wanted(&running_thumb.key, 4));
         assert!(state.finish_job(&running_thumb));
         assert_eq!(state.bg_running, 0);
     }

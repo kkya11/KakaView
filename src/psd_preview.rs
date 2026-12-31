@@ -367,18 +367,14 @@ pub(crate) fn decode_composite(path: &Path, max_edge: Option<u32>) -> Result<Dec
     if merged_length == 0 || merged_length > MAX_MERGED_BYTES {
         return Err("PSD 合成图数据超出解码范围".into());
     }
-    let mut merged_data = Vec::with_capacity(merged_length as usize);
-    file.read_to_end(&mut merged_data)
-        .map_err(|error| format!("无法读取 PSD 合成图：{error}"))?;
-
     let mut minimal_file = Vec::with_capacity(
-        header_bytes.len()
-            + 4
+        (header_bytes.len()
+            + 8
             + color_data.len()
-            + 4
             + resource_data.len()
-            + length_field_size
-            + merged_data.len(),
+            + 2 * length_field_size
+            + merged_length as usize)
+            .saturating_add(1024 * 1024),
     );
     minimal_file.extend_from_slice(&header_bytes);
     minimal_file.extend_from_slice(&(color_data.len() as u32).to_be_bytes());
@@ -390,10 +386,16 @@ pub(crate) fn decode_composite(path: &Path, max_edge: Option<u32>) -> Result<Dec
     } else {
         minimal_file.extend_from_slice(&0u64.to_be_bytes());
     }
-    minimal_file.extend_from_slice(&merged_data);
+    minimal_file.resize(minimal_file.len() + merged_length as usize, 0);
+    let merged_start = minimal_file.len() - merged_length as usize;
+    file.read_exact(&mut minimal_file[merged_start..])
+        .map_err(|error| format!("无法读取 PSD 合成图：{error}"))?;
 
     let mut parsed = rust_motion_psd::PsdFile::from_bytes(&minimal_file)
         .map_err(|error| format!("PSD 合成图解析失败：{error}"))?;
+    if !parsed.has_real_merged_data().unwrap_or(true) {
+        return Err("PSD 未保存真实合成图".into());
+    }
     if has_layer_info {
         parsed.layer_info = Some(rust_motion_psd::LayerInfo {
             merged_alpha: layer_merged_alpha,

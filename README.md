@@ -32,7 +32,7 @@ Windows 上的原生看图与设计文件查看器。基于 Rust + eframe / egui
 | PDF / 新版 AI | 内置 `pdfium.dll` 多页瓦片渲染，支持加密 PDF 密码输入、放大高清重渲染 |
 | 老版 AI / EPS | 内置便携版 Ghostscript 渲染 |
 | 相机 RAW（CR2/CR3/NEF/ARW/DNG 等）、HEIC / HEIF / AVIF | 依赖 Windows 系统已安装的 WIC 解码扩展（可从微软商店安装 Raw Image Extension、HEIF Image Extensions、AV1 Video Extension） |
-| 资源管理器缩略图 | 支持 PSD / PSB / AI / PDF / EPS / SVG / TIFF（由独立组件 `kakaview_thumb.dll` 提供，需管理员权限注册到系统） |
+| 资源管理器缩略图 | 支持 PSD / PSB / AI / PDF / EPS / SVG / TIFF（缩略图左下角带格式角标以区分格式；由独立组件 `kakaview_thumb.dll` 提供，需管理员权限注册到系统） |
 
 ## 常用快捷键
 
@@ -40,7 +40,7 @@ Windows 上的原生看图与设计文件查看器。基于 Rust + eframe / egui
 |---|---|
 | 打开文件 / 文件夹 | `Ctrl+O`，或直接拖入窗口、`Ctrl+V` 粘贴 |
 | 上一张 / 下一张 | `←` / `→`（多页 PDF 内先翻页，页尾再切文件；`Ctrl+→` / `Ctrl+←` 强制切文件） |
-| 文档内翻页 / 跳页 | `PageUp` / `PageDown`；`G` 输入页码跳转 |
+| 文档内翻页 / 跳页 | `PageUp` / `PageDown`；`G` 输入页码跳转（跳页输入时自动屏蔽中文输入法避免误上屏） |
 | 首页 / 末页 | `Home` / `End` |
 | 缩放 | 滚轮；`+` / `−`；`0` 或 `F` 适应窗口；`1` 实际大小 100% |
 | 1:1 实际大小 | 双击图片：以双击处为中心放大到 100%，再次双击恢复适应窗口 |

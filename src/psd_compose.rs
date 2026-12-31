@@ -27,13 +27,23 @@ pub fn compose_layers(
     file: &PsdFile,
     is_wanted: &dyn Fn() -> bool,
 ) -> Result<RgbaImage, String> {
+    compose_layers_bounded(file, None, is_wanted)
+}
+
+pub fn compose_layers_bounded(
+    file: &PsdFile,
+    max_edge: Option<u32>,
+    is_wanted: &dyn Fn() -> bool,
+) -> Result<RgbaImage, String> {
     if !is_wanted() {
         return Err("已取消当前图片的解码".into());
     }
-    let (w, h) = (u32::from(file.header.width), u32::from(file.header.height));
+    let (doc_w, doc_h) = (u32::from(file.header.width), u32::from(file.header.height));
+    let (cw, ch) = bounded_dims(doc_w, doc_h, max_edge);
+    let scale = cw as f32 / doc_w.max(1) as f32;
     let tree = file.layer_tree_max_depth(64);
-    let mut canvas = RgbaImage::new(w, h);
-    compose_siblings(file, &tree, &mut canvas, is_wanted)?;
+    let mut canvas = RgbaImage::new(cw, ch);
+    compose_siblings(file, &tree, &mut canvas, scale, is_wanted)?;
     Ok(canvas)
 }
 
@@ -45,16 +55,118 @@ pub fn compose_subtree(
     if !is_wanted() {
         return Err("已取消当前图片的解码".into());
     }
-    let (w, h) = (u32::from(file.header.width), u32::from(file.header.height));
-    let mut canvas = RgbaImage::new(w, h);
-    draw_node(file, root, &mut canvas, true, is_wanted)?;
+    let doc_w = u32::from(file.header.width);
+    let doc_h = u32::from(file.header.height);
+    let mut canvas = RgbaImage::new(doc_w, doc_h);
+    draw_node(file, root, &mut canvas, true, 1.0, is_wanted)?;
     Ok(canvas)
+}
+
+pub fn compose_subtree_bounded(
+    file: &PsdFile,
+    root: &rust_motion_psd::LayerNode,
+    max_edge: u32,
+    is_wanted: &dyn Fn() -> bool,
+) -> Result<RgbaImage, String> {
+    if !is_wanted() {
+        return Err("已取消当前图片的解码".into());
+    }
+    let doc_w = u32::from(file.header.width);
+    let doc_h = u32::from(file.header.height);
+    let (cw, ch) = bounded_dims(doc_w, doc_h, Some(max_edge.max(1)));
+    let scale = cw as f32 / doc_w.max(1) as f32;
+    let mut canvas = RgbaImage::new(cw, ch);
+    draw_node(file, root, &mut canvas, true, scale, is_wanted)?;
+    Ok(canvas)
+}
+
+pub fn compose_selected_layers(
+    file: &PsdFile,
+    layer_indices: &[usize],
+    max_edge: Option<u32>,
+    group_opa: &std::collections::HashMap<usize, f32>,
+    is_wanted: &dyn Fn() -> bool,
+) -> Result<(RgbaImage, usize), String> {
+    if !is_wanted() {
+        return Err("已取消当前图片的解码".into());
+    }
+    let (doc_w, doc_h) = (u32::from(file.header.width), u32::from(file.header.height));
+    let (cw, ch) = bounded_dims(doc_w, doc_h, max_edge);
+    let scale = cw as f32 / doc_w.max(1) as f32;
+    let selected: std::collections::HashSet<usize> = layer_indices.iter().copied().collect();
+    let mut canvas = RgbaImage::new(cw, ch);
+    let mut painted = 0usize;
+    for idx in 0..file.layers().len() {
+        if !is_wanted() {
+            return Err("已取消当前图片的解码".into());
+        }
+        if !selected.contains(&idx) || file.layers()[idx].section_type() != SectionType::Other {
+            continue;
+        }
+        if let Some(mut item) = render_layer(file, idx, is_wanted)? {
+            let go = group_opa.get(&idx).copied().unwrap_or(1.0);
+            for px in item.img.pixels_mut() {
+                px[3] = (f32::from(px[3]) * go).round().clamp(0.0, 255.0) as u8;
+            }
+            let sw = (item.img.width() as f32 * scale).round().max(1.0) as u32;
+            let sh = (item.img.height() as f32 * scale).round().max(1.0) as u32;
+            if (sw, sh) != (item.img.width(), item.img.height()) {
+                item.img = image::imageops::resize(
+                    &item.img,
+                    sw,
+                    sh,
+                    image::imageops::FilterType::Triangle,
+                );
+            }
+            let ox = (item.left as f32 * scale).round() as i32;
+            let oy = (item.top as f32 * scale).round() as i32;
+            let x0 = ox.max(0);
+            let y0 = oy.max(0);
+            let x1 = (ox + item.img.width() as i32).min(canvas.width() as i32);
+            let y1 = (oy + item.img.height() as i32).min(canvas.height() as i32);
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let src = *item.img.get_pixel((x - ox) as u32, (y - oy) as u32);
+                    let sa = f32::from(src[3]) / 255.0;
+                    if sa <= 0.0 {
+                        continue;
+                    }
+                    let dst = canvas.get_pixel_mut(x as u32, y as u32);
+                    let da = f32::from(dst[3]) / 255.0;
+                    let out_a = sa + da * (1.0 - sa);
+                    for channel in 0..3 {
+                        let value = (f32::from(src[channel]) * sa
+                            + f32::from(dst[channel]) * da * (1.0 - sa))
+                            / out_a;
+                        dst[channel] = value.round().clamp(0.0, 255.0) as u8;
+                    }
+                    dst[3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+            painted += 1;
+        }
+    }
+    Ok((canvas, painted))
+}
+
+fn bounded_dims(w: u32, h: u32, max_edge: Option<u32>) -> (u32, u32) {
+    match max_edge.filter(|edge| *edge > 0 && w.max(h) > *edge) {
+        Some(edge) => {
+            let longest = u64::from(w.max(h));
+            (
+                (u64::from(w) * u64::from(edge) / longest).max(1) as u32,
+                (u64::from(h) * u64::from(edge) / longest).max(1) as u32,
+            )
+        }
+        None => (w, h),
+    }
 }
 
 fn compose_siblings(
     file: &PsdFile,
     nodes: &[rust_motion_psd::LayerNode],
     dst: &mut RgbaImage,
+    scale: f32,
     is_wanted: &dyn Fn() -> bool,
 ) -> Result<(), String> {
     let mut i = 0usize;
@@ -66,7 +178,7 @@ fn compose_siblings(
         if rec.section_type() == SectionType::Other && rec.clipping != 0 {
             if let Some(base_pos) = find_base_index(file, nodes, i) {
                 if i == base_pos + 1 {
-                    draw_clipping_chain(file, nodes, base_pos, dst, is_wanted)?;
+                    draw_clipping_chain(file, nodes, base_pos, dst, scale, is_wanted)?;
                     while i + 1 < nodes.len() {
                         let next = &file.layers()[nodes[i + 1].index()];
                         if next.section_type() == SectionType::Other && next.clipping != 0 {
@@ -77,10 +189,10 @@ fn compose_siblings(
                     }
                 }
             } else {
-                draw_node(file, &nodes[i], dst, false, is_wanted)?;
+                draw_node(file, &nodes[i], dst, false, scale, is_wanted)?;
             }
         } else {
-            draw_node(file, &nodes[i], dst, false, is_wanted)?;
+            draw_node(file, &nodes[i], dst, false, scale, is_wanted)?;
         }
         i += 1;
     }
@@ -110,6 +222,7 @@ fn draw_node(
     node: &rust_motion_psd::LayerNode,
     dst: &mut RgbaImage,
     selected_root: bool,
+    scale: f32,
     is_wanted: &dyn Fn() -> bool,
 ) -> Result<(), String> {
     if !is_wanted() {
@@ -129,11 +242,11 @@ fn draw_node(
         let mode = group_blend_mode(rec);
         let passthrough = matches!(mode, BlendMode::PassThrough | BlendMode::Normal);
         if rec.opacity == 255 && passthrough {
-            return compose_siblings(file, node.children(), dst, is_wanted);
+            return compose_siblings(file, node.children(), dst, scale, is_wanted);
         }
-        // 非透传组：先独立渲染子图层树，再裁剪到非透明包围盒后按组不透明度与混合模式叠加。
+        // 非透传组：先在输出画布分辨率独立渲染子图层树，再裁剪到非透明包围盒叠加。
         let mut group = RgbaImage::new(dst.width(), dst.height());
-        compose_siblings(file, node.children(), &mut group, is_wanted)?;
+        compose_siblings(file, node.children(), &mut group, scale, is_wanted)?;
         let (gx, gy, cw, ch) = nonzero_bbox(&group);
         if cw == 0 || ch == 0 {
             return Ok(());
@@ -156,7 +269,15 @@ fn draw_node(
         return Ok(());
     }
     if let Some(item) = render_layer(file, node.index(), is_wanted)? {
-        blend_local(dst, &item.img, item.left, item.top, rec.opacity, rec.blend_mode);
+        blend_scaled_local(
+            dst,
+            &item.img,
+            item.left,
+            item.top,
+            rec.opacity,
+            rec.blend_mode,
+            scale,
+        );
     }
     Ok(())
 }
@@ -166,6 +287,7 @@ fn draw_clipping_chain(
     nodes: &[rust_motion_psd::LayerNode],
     base_pos: usize,
     dst: &mut RgbaImage,
+    scale: f32,
     is_wanted: &dyn Fn() -> bool,
 ) -> Result<(), String> {
     let base_idx = nodes[base_pos].index();
@@ -184,10 +306,14 @@ fn draw_clipping_chain(
     let Some(base_item) = render_layer(file, base_idx, is_wanted)? else {
         return Ok(());
     };
-    let mut min_x = base_item.left.max(0);
-    let mut min_y = base_item.top.max(0);
-    let mut max_x = (base_item.left + base_item.img.width() as i32).min(dst.width() as i32);
-    let mut max_y = (base_item.top + base_item.img.height() as i32).min(dst.height() as i32);
+    let mut min_x = (base_item.left as f32 * scale) as i32;
+    let mut min_y = (base_item.top as f32 * scale) as i32;
+    let mut max_x = (((base_item.left + base_item.img.width() as i32) as f32) * scale) as i32;
+    let mut max_y = (((base_item.top + base_item.img.height() as i32) as f32) * scale) as i32;
+    min_x = min_x.clamp(0, dst.width() as i32);
+    min_y = min_y.clamp(0, dst.height() as i32);
+    max_x = max_x.clamp(0, dst.width() as i32);
+    max_y = max_y.clamp(0, dst.height() as i32);
     let mut items: Vec<Option<LocalImage>> = (0..end - base_pos).map(|_| None).collect();
     items[0] = Some(base_item);
 
@@ -200,13 +326,17 @@ fn draw_clipping_chain(
             continue;
         }
         if let Some(item) = render_layer(file, idx, is_wanted)? {
-            min_x = min_x.min(item.left.max(0));
-            min_y = min_y.min(item.top.max(0));
-            max_x = max_x.max((item.left + item.img.width() as i32).min(dst.width() as i32));
-            max_y = max_y.max((item.top + item.img.height() as i32).min(dst.height() as i32));
+            min_x = min_x.min((item.left as f32 * scale) as i32);
+            min_y = min_y.min((item.top as f32 * scale) as i32);
+            max_x = max_x.max((((item.left + item.img.width() as i32) as f32) * scale) as i32);
+            max_y = max_y.max((((item.top + item.img.height() as i32) as f32) * scale) as i32);
             items[off] = Some(item);
         }
     }
+    min_x = min_x.clamp(0, dst.width() as i32);
+    min_y = min_y.clamp(0, dst.height() as i32);
+    max_x = max_x.clamp(min_x, dst.width() as i32);
+    max_y = max_y.clamp(min_y, dst.height() as i32);
     if min_x >= max_x || min_y >= max_y {
         return Ok(());
     }
@@ -218,19 +348,26 @@ fn draw_clipping_chain(
     let mut group = RgbaImage::new(bw, bh);
     let mut clip_alpha = vec![0u8; (bw * bh) as usize];
     if let Some(base) = &items[0] {
-        blend_local(
+        blend_scaled_local(
             &mut group,
             &base.img,
-            base.left - min_x,
-            base.top - min_y,
+            base.left,
+            base.top,
             file.layers()[base_idx].opacity,
             file.layers()[base_idx].blend_mode,
+            scale,
         );
-        for (i, px) in base.img.pixels().enumerate() {
-            let gx = base.left - min_x + (i as u32 % base.img.width()) as i32;
-            let gy = base.top - min_y + (i as u32 / base.img.width()) as i32;
-            if gx >= 0 && gy >= 0 && gx < bw as i32 && gy < bh as i32 {
-                clip_alpha[gy as usize * bw as usize + gx as usize] = px[3];
+        for py in 0..bh {
+            for px in 0..bw {
+                let sx = (((px as i32 + min_x) as f32 - base.left as f32 * scale) / scale) as i32;
+                let sy = (((py as i32 + min_y) as f32 - base.top as f32 * scale) / scale) as i32;
+                if sx >= 0
+                    && sy >= 0
+                    && (sx as u32) < base.img.width()
+                    && (sy as u32) < base.img.height()
+                {
+                    clip_alpha[(py * bw + px) as usize] = base.img.get_pixel(sx as u32, sy as u32)[3];
+                }
             }
         }
     }
@@ -239,9 +376,21 @@ fn draw_clipping_chain(
         let Some(item) = item else { continue };
         let mut lm = item.img.clone();
         let lw = lm.width();
+        let scaled_w = (lw as f32 * scale).round().max(1.0) as u32;
+        let scaled_h = (lm.height() as f32 * scale).round().max(1.0) as u32;
+        if (scaled_w, scaled_h) != (lm.width(), lm.height()) {
+            lm = image::imageops::resize(
+                &lm,
+                scaled_w,
+                scaled_h,
+                image::imageops::FilterType::Triangle,
+            );
+        }
+        let ix = (item.left as f32 * scale).round() as i32 - min_x;
+        let iy = (item.top as f32 * scale).round() as i32 - min_y;
         for (i, px) in lm.pixels_mut().enumerate() {
-            let gx = item.left - min_x + (i as u32 % lw) as i32;
-            let gy = item.top - min_y + (i as u32 / lw) as i32;
+            let gx = ix + (i as u32 % scaled_w.max(1)) as i32;
+            let gy = iy + (i as u32 / scaled_w.max(1)) as i32;
             let cm = if gx >= 0 && gy >= 0 && gx < bw as i32 && gy < bh as i32 {
                 clip_alpha[gy as usize * bw as usize + gx as usize]
             } else {
@@ -253,8 +402,8 @@ fn draw_clipping_chain(
         blend_local(
             &mut group,
             &lm,
-            item.left - min_x,
-            item.top - min_y,
+            ix,
+            iy,
             rec.opacity,
             rec.blend_mode,
         );
@@ -408,6 +557,32 @@ fn blend_pixel(dp: &mut [u8], src: &[u8], sa: u32, multiply: bool) {
     dp[1] = ((num_g + half) / denom).min(255) as u8;
     dp[2] = ((num_b + half) / denom).min(255) as u8;
     dp[3] = ((out_a_num + 127) / 255) as u8;
+}
+
+fn blend_scaled_local(
+    dst: &mut RgbaImage,
+    src: &RgbaImage,
+    left: i32,
+    top: i32,
+    opacity: u8,
+    blend: BlendMode,
+    scale: f32,
+) {
+    if (scale - 1.0).abs() < 1e-4 {
+        blend_local(dst, src, left, top, opacity, blend);
+        return;
+    }
+    let sw = (src.width() as f32 * scale).round().max(1.0) as u32;
+    let sh = (src.height() as f32 * scale).round().max(1.0) as u32;
+    let resized = image::imageops::resize(src, sw, sh, image::imageops::FilterType::Triangle);
+    blend_local(
+        dst,
+        &resized,
+        (left as f32 * scale).round() as i32,
+        (top as f32 * scale).round() as i32,
+        opacity,
+        blend,
+    );
 }
 
 fn blend_local(

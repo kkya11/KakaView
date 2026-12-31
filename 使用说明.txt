@@ -14,7 +14,7 @@ https://github.com/kkya11/KakaView
 
 重要提示：请不要只单独拷走 kakaview.exe！PDF、AI、EPS 预览依赖同目录下的 assets 文件夹，
 请通过安装程序安装，或保持整个文件夹一起移动。
-安装后，Windows 资源管理器也能直接为 PSD / PSB / AI / PDF / EPS / SVG / TIFF 显示内容缩略图（无需先打开 KakaView）。
+安装后，Windows 资源管理器也能直接为 PSD / PSB / AI / PDF / EPS / SVG / TIFF 显示内容缩略图（无需先打开 KakaView，缩略图左下角带格式角标方便区分）。
 （缩略图处理器写入系统级注册表，需要管理员授权；安装程序可自动完成，也可在 设置 → 系统集成 里随时启用或关闭。）
 
 二、安装、更新与卸载

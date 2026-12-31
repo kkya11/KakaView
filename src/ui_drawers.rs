@@ -498,6 +498,9 @@ impl super::KakaViewApp {
             rects.push(drawer_rect);
             d.insert_temp(Id::new("kv-drawer-rects"), rects);
         });
+        if self.st.thumb_mode == ThumbStripMode::Pages && self.st.page_count <= 1 {
+            self.st.thumb_mode = ThumbStripMode::Files;
+        }
         let mode = self.st.thumb_mode;
         let files_filtered = self.st.is_browse_filtered();
         let (title, count_txt) = match mode {
@@ -1208,8 +1211,15 @@ impl super::KakaViewApp {
                                         let result = self.st.trigger_thumb_drag(&path, 0, None);
                                         self.finish_drag(ui.ctx(), result);
                                     }
-                                    let st_ptr: *mut kakaview_core::state::ViewerState =
-                                        &mut self.st as *mut kakaview_core::state::ViewerState;
+                                    enum RowMenuAction {
+                                        DeleteSelected,
+                                        ToggleFavoriteBatch,
+                                        Open(PathBuf),
+                                        Rename,
+                                        OpenInPs,
+                                        DeleteOne,
+                                    }
+                                    let mut menu_action: Option<RowMenuAction> = None;
                                     let p_menu = path.clone();
                                     let is_cur_row = selected;
                                     let in_multi_menu = multi_checked && multi_sel_len > 1;
@@ -1226,7 +1236,7 @@ impl super::KakaViewApp {
                                             )
                                             .clicked()
                                             {
-                                                unsafe { (*st_ptr).delete_selected_files() };
+                                                menu_action = Some(RowMenuAction::DeleteSelected);
                                                 ui.close();
                                             }
                                             if widgets::menu_item(
@@ -1238,7 +1248,7 @@ impl super::KakaViewApp {
                                             )
                                             .clicked()
                                             {
-                                                unsafe { (*st_ptr).toggle_favorite_batch() };
+                                                menu_action = Some(RowMenuAction::ToggleFavoriteBatch);
                                                 ui.close();
                                             }
                                             ui.separator();
@@ -1252,7 +1262,7 @@ impl super::KakaViewApp {
                                         )
                                         .clicked()
                                         {
-                                            unsafe { (*st_ptr).open_target(&p_menu) };
+                                            menu_action = Some(RowMenuAction::Open(p_menu.clone()));
                                             ui.close();
                                         }
                                         if widgets::menu_item(
@@ -1282,12 +1292,7 @@ impl super::KakaViewApp {
                                         )
                                         .clicked()
                                         {
-                                            unsafe {
-                                                if !is_cur_row {
-                                                    (*st_ptr).open_target(&p_menu);
-                                                }
-                                                (*st_ptr).start_rename_current();
-                                            }
+                                            menu_action = Some(RowMenuAction::Rename);
                                             ui.close();
                                         }
                                         if widgets::menu_item(
@@ -1299,7 +1304,7 @@ impl super::KakaViewApp {
                                         )
                                         .clicked()
                                         {
-                                            unsafe { (*st_ptr).open_in_ps(&p_menu) };
+                                            menu_action = Some(RowMenuAction::OpenInPs);
                                             ui.close();
                                         }
                                         ui.separator();
@@ -1324,10 +1329,32 @@ impl super::KakaViewApp {
                                         )
                                         .clicked()
                                         {
-                                            unsafe { (*st_ptr).request_delete_path(&p_menu) };
+                                            menu_action = Some(RowMenuAction::DeleteOne);
                                             ui.close();
                                         }
                                     });
+                                    match menu_action {
+                                        Some(RowMenuAction::DeleteSelected) => {
+                                            self.st.delete_selected_files();
+                                        }
+                                        Some(RowMenuAction::ToggleFavoriteBatch) => {
+                                            self.st.toggle_favorite_batch();
+                                        }
+                                        Some(RowMenuAction::Open(p)) => {
+                                            self.st.open_target(&p);
+                                        }
+                                        Some(RowMenuAction::Rename) => {
+                                            if !is_cur_row {
+                                                self.st.open_target(&p_menu);
+                                            }
+                                            self.st.start_rename_current();
+                                        }
+                                        Some(RowMenuAction::OpenInPs) => self.st.open_in_ps(&p_menu),
+                                        Some(RowMenuAction::DeleteOne) => {
+                                            self.st.request_delete_path(&p_menu);
+                                        }
+                                        None => {}
+                                    }
                                 }
                             });
                         }
@@ -3078,4 +3105,177 @@ fn location_row(ui: &mut Ui, path: &Path, dir_str: &str) -> bool {
         platform::reveal_in_folder(path);
     }
     copied
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kakaview_core::state::ViewerState;
+
+    #[test]
+    fn ui_thumb_panel_rapid_click_stress() {
+        let dir = std::env::temp_dir().join(format!("kv-ui-thumb-stress-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut files = Vec::new();
+        for i in 0..30 {
+            let p = dir.join(format!("img_{i:02}.png"));
+            image::RgbImage::from_pixel(1600 + i * 30, 1200, image::Rgb([i as u8 * 7, 80, 160]))
+                .save(&p)
+                .unwrap();
+            files.push(p);
+        }
+        let ctx = egui::Context::default();
+        kakaview_core::theme::install_fonts(&ctx);
+        let _ = ctx.run_ui(
+            egui::RawInput { max_texture_side: Some(16384), ..Default::default() },
+            |_| {},
+        );
+        let mut st = ViewerState::new(kakaview_core::config::AppConfig::default());
+        st.thumb_open = true;
+        st.set_files(files, 0);
+        let mut app = super::super::KakaViewApp {
+            st,
+            hwnd: None,
+            ambient: kakaview_core::ambient::AmbientBg::new(),
+            brand_tex: None,
+            fullscreen: false,
+            maximized: false,
+            last_canvas_rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0)),
+            fit_factor: 1.0,
+            drop_active: false,
+            ipc_rx: std::sync::mpsc::channel().1,
+            assoc_open: false,
+            settings_open: false,
+            about_open: false,
+            assoc_confirm_unreg: false,
+            assoc_stats_cache: None,
+            raw_press_pos: None,
+            pan_last_pos: None,
+            toolbar_active_until: 0.0,
+            toolbar_hovered_last: false,
+            toolbar_wait_for_pointer_move: false,
+            toolbar_wait_pointer_pos: None,
+            toolbar_last_path: None,
+            rbtn_press_pos: None,
+            rbtn_press_window_pos: None,
+            rbtn_moved: false,
+            rbtn_max_dist: 0.0,
+            canvas_ctx_menu_open: false,
+            ctx_menu_pos: pos2(0.0, 0.0),
+            thumb_scroll_x: 0.0,
+            cached_file_meta: None,
+            cached_exif: None,
+            recents_probe: None,
+            tag_edit_path: None,
+            tag_edit_text: String::new(),
+            last_time_s: 0.0,
+            clean_mode: false,
+            isolated: true,
+            last_saved_rect: None,
+            last_saved_at: std::time::Instant::now(),
+            space_press_start: None,
+            last_wheel_nav: None,
+            space_used_for_pan: false,
+            window_on_top: false,
+            last_window_title: String::new(),
+            applied_window_on_top: true,
+            last_fullscreen_for_level: false,
+            ui_frames_drawn: 1,
+            pending_dblclick: None,
+            loading_press_track: None,
+            last_pointer_move_time: std::time::Instant::now(),
+            cursor_hidden_by_app: false,
+            update: kakaview_core::updater::UpdateUi::new(),
+            update_notified: false,
+            qa: None,
+        };
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+        let mut time = 0.0f64;
+        let mut rng: u64 = 99;
+        let mut run_frame = |app: &mut super::super::KakaViewApp, events: Vec<egui::Event>| {
+            time += 0.016;
+            app.st.tick_hi_res_rerender(&ctx);
+            app.st.drain_results(&ctx);
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(time),
+                events,
+                max_texture_side: Some(16384),
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(raw, |root| {
+                egui::CentralPanel::default().show(root, |ui| {
+                    app.draw_overlay_thumb_drawer(ui, screen, 54.0, 84.0);
+                    if let Some(view) = &app.st.view {
+                        let tex = view.texture.clone();
+                        let key = view.key.clone();
+                        app.st.draw_canvas_image(ui, screen, &tex, 0.016);
+                        let _ = key;
+                    } else if app.st.engine.is_key_active_for_current() {
+                        let tex = ctx.load_texture("fallback", egui::ColorImage::new([1, 1], vec![Color32::WHITE]), egui::TextureOptions::LINEAR);
+                        app.st.draw_canvas_image(ui, screen, &tex, 0.016);
+                    }
+                });
+            });
+        };
+        for frame in 0..1200u32 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let y = 160.0 + ((rng >> 8) % 8) as f32 * 66.0;
+            let x = 60.0 + (rng % 220) as f32;
+            let p = pos2(x, y);
+            let mut evs = vec![egui::Event::PointerMoved(p)];
+            match frame % 11 {
+                0 | 2 | 4 => {
+                    evs.push(egui::Event::PointerButton {
+                        pos: p,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                    evs.push(egui::Event::PointerButton {
+                        pos: p,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                1 => {
+                    evs.push(egui::Event::PointerButton {
+                        pos: p,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                3 => {
+                    evs.push(egui::Event::PointerButton {
+                        pos: p,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                5 => {
+                    if frame % 55 == 5 {
+                        app.st.set_search_query("img_1".into());
+                    } else {
+                        app.st.clear_browse_filters();
+                    }
+                }
+                _ => {}
+            }
+            if frame % 7 == 0 {
+                app.st.target_angle_deg = ((frame % 4) as f32) * 90.0;
+            }
+            if frame % 5 == 0 {
+                app.st.target_zoom = if frame % 10 == 0 { 0.35 } else { 1.0 };
+                app.st.fit_mode = app.st.target_zoom < 0.5;
+            }
+            run_frame(&mut app, evs);
+        }
+        assert!(app.st.current_idx.is_none_or(|i| i < app.st.files.len()));
+        app.st.clear_browse_filters();
+        assert!(app.st.files.len() >= 30);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

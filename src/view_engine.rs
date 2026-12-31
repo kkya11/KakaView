@@ -1349,6 +1349,14 @@ impl ViewEngine {
         if let Some((img, _)) = initial_fit {
             let fs = (img.width() as f32 / lw.max(1) as f32).min(1.0);
             let ci = color_image_from_rgba(img);
+            let over_limit = ci.size[0] > ctx.input(|i| i.max_texture_side)
+                || ci.size[1] > ctx.input(|i| i.max_texture_side);
+            let ci = fit_color_image_to_max_side(ctx, ci);
+            let fs = if over_limit {
+                (ci.size[0] as f32 / lw.max(1) as f32).min(1.0)
+            } else {
+                fs
+            };
             src.fit_tex = Some(load_color_tex(ctx, "eng-fit-init", ci, FIT_TEX_OPTS));
             src.fit_scale = fs.max(1e-4);
         }
@@ -1551,8 +1559,12 @@ impl ViewEngine {
                             src.page_count = page_count;
                             src.is_vector = is_vector;
                             src.pdf_base_scale = pdf_base_scale;
-                            let fs = if color_image.size[0] == src.logical_width as usize
-                                && color_image.size[1] == src.logical_height as usize
+                            let orig_w = color_image.size[0];
+                            let ci = fit_color_image_to_max_side(ctx, color_image);
+                            let fs = if ci.size[0] != orig_w {
+                                (ci.size[0] as f32 / src.logical_width.max(1) as f32).min(1.0)
+                            } else if ci.size[0] == src.logical_width as usize
+                                && ci.size[1] == src.logical_height as usize
                             {
                                 1.0
                             } else {
@@ -1560,7 +1572,7 @@ impl ViewEngine {
                             };
                             src.fit_scale = fs.max(1e-4);
                             src.fit_tex =
-                                Some(load_color_tex(ctx, "eng-fit", color_image, FIT_TEX_OPTS));
+                                Some(load_color_tex(ctx, "eng-fit", ci, FIT_TEX_OPTS));
                             if lw_changed {
                                 src.tiles.clear();
                                 src.lru.clear();
@@ -2615,6 +2627,34 @@ fn prune_lru(src: &mut EngineSource) {
     src.lru.retain(|k| src.tiles.contains_key(k));
 }
 
+/// 超出 GPU `max_texture_side` 的纹理会让 egui_glow 在帧末上传时直接 assert panic，这里先等比缩小。
+pub(crate) fn fit_color_image_to_max_side(
+    ctx: &egui::Context,
+    ci: egui::ColorImage,
+) -> egui::ColorImage {
+    let max_side = ctx.input(|i| i.max_texture_side).max(1);
+    let [w, h] = ci.size;
+    if w <= max_side && h <= max_side {
+        return ci;
+    }
+    let mut raw = Vec::with_capacity(w * h * 4);
+    for p in &ci.pixels {
+        raw.extend_from_slice(&p.to_array());
+    }
+    let Some(img) = image::RgbaImage::from_raw(w as u32, h as u32, raw) else {
+        return ci;
+    };
+    let edge = u32::try_from(max_side).unwrap_or(u32::MAX);
+    let scale = (edge as f64 / w as f64).min(edge as f64 / h as f64);
+    let tw = ((w as f64 * scale).round() as u32).clamp(1, edge);
+    let th = ((h as f64 * scale).round() as u32).clamp(1, edge);
+    let small = image::imageops::thumbnail(&img, tw, th);
+    egui::ColorImage::from_rgba_unmultiplied(
+        [small.width() as usize, small.height() as usize],
+        small.as_raw(),
+    )
+}
+
 fn load_color_tex(
     ctx: &egui::Context,
     prefix: &str,
@@ -2623,6 +2663,7 @@ fn load_color_tex(
 ) -> TextureHandle {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let ci = fit_color_image_to_max_side(ctx, ci);
     ctx.load_texture(format!("{prefix}-{n}"), ci, opts)
 }
 
@@ -2956,6 +2997,25 @@ mod tests {
             egui::ColorImage::new([1, 1], vec![Color32::WHITE]),
             TextureOptions::LINEAR,
         )
+    }
+
+    #[test]
+    fn load_color_tex_clamps_to_gpu_max_texture_side() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                max_texture_side: Some(1024),
+                ..Default::default()
+            },
+            |_| {},
+        );
+        let ci = egui::ColorImage::new([3000, 1500], vec![Color32::WHITE; 3000 * 1500]);
+        let tex = load_color_tex(&ctx, "test-max-side", ci, TextureOptions::LINEAR);
+        assert_eq!(tex.size(), [1024, 512]);
+
+        let big = egui::ColorImage::new([1200, 2400], vec![Color32::WHITE; 1200 * 2400]);
+        let tex2 = crate::state::upload_color_image(&ctx, big, "test-upload-max-side");
+        assert_eq!(tex2.size(), [512, 1024]);
     }
 
     fn make_job(bucket: u32, tx: i32, ty: i32, rank: u8, prio: f32, generation: u64) -> TileJob {

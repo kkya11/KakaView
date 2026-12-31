@@ -505,8 +505,13 @@ pub struct ViewerState {
     pub paste_counter: u64,
     pub pan_velocity: Vec2,
     pub engine: crate::view_engine::ViewEngine,
-    meta_light_tx: mpsc::Sender<(PathBuf, usize, Option<usize>, Option<FileStamp>, Result<(crate::decode::FileMeta, Vec<crate::decode::PsdLayerInfo>, usize), String>)>,
-    meta_light_rx: mpsc::Receiver<(PathBuf, usize, Option<usize>, Option<FileStamp>, Result<(crate::decode::FileMeta, Vec<crate::decode::PsdLayerInfo>, usize), String>)>,
+    meta_light_tx: mpsc::Sender<(u64, PathBuf, usize, Option<usize>, Option<FileStamp>, Result<(crate::decode::FileMeta, Vec<crate::decode::PsdLayerInfo>, usize), String>)>,
+    meta_light_rx: mpsc::Receiver<(u64, PathBuf, usize, Option<usize>, Option<FileStamp>, Result<(crate::decode::FileMeta, Vec<crate::decode::PsdLayerInfo>, usize), String>)>,
+    meta_light_req_tx: Option<mpsc::Sender<(u64, PathBuf, usize, Option<usize>, FileKind, Option<egui::Context>)>>,
+    meta_light_worker: Option<std::thread::JoinHandle<()>>,
+    meta_light_latest_seq: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    meta_light_seq: u64,
+    meta_light_active_seq: u64,
     meta_light_inflight: Option<(PathBuf, usize, Option<usize>)>,
     pub lock_zoom: bool,
     pub birdseye_open: bool,
@@ -689,6 +694,11 @@ impl ViewerState {
             engine: crate::view_engine::ViewEngine::new(),
             meta_light_tx,
             meta_light_rx,
+            meta_light_req_tx: None,
+            meta_light_worker: None,
+            meta_light_latest_seq: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            meta_light_seq: 0,
+            meta_light_active_seq: 0,
             meta_light_inflight: None,
             lock_zoom: false,
             birdseye_open: false,
@@ -1462,11 +1472,9 @@ impl ViewerState {
             .and_then(|p| self.pdf_page_count_hint.get(p).copied())
             .unwrap_or(1)
             .max(1);
-        self.thumb_mode = if self.kind.is_some_and(|k| k.supports_pages()) {
-            ThumbStripMode::Pages
-        } else {
-            ThumbStripMode::Files
-        };
+        if !self.kind.is_some_and(|k| k.supports_pages()) || self.page_count <= 1 {
+            self.thumb_mode = ThumbStripMode::Files;
+        }
         self.engine.clear();
         self.last_engine_sync = None;
         self.meta_dirty = true;
@@ -2081,11 +2089,9 @@ impl ViewerState {
         self.gif_frames.clear();
         self.gif_frame_idx = 0;
 
-        self.thumb_mode = if kind.supports_pages() {
-            ThumbStripMode::Pages
-        } else {
-            ThumbStripMode::Files
-        };
+        if !kind.supports_pages() || self.page_count <= 1 {
+            self.thumb_mode = ThumbStripMode::Files;
+        }
 
         self.meta.page_count = self.page_count;
         self.hi_res_blocked_above.clear();
@@ -2666,6 +2672,15 @@ impl ViewerState {
         let Some(key) = self.current_image_key() else {
             return;
         };
+        self.meta_light_seq = self.meta_light_seq.wrapping_add(1).max(1);
+        self.meta_light_latest_seq.store(
+            self.meta_light_seq,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        self.meta_light_active_seq = 0;
+        self.pool.prune_queued_thumbs(|p, page| {
+            self.thumb_open && p == key.path && (page == 0 || page == key.page)
+        });
         let cur_kind = self.kind.unwrap_or_else(|| decode::detect_kind(&key.path));
         self.loading_since = Instant::now();
         if self.is_engine_managed_key(&key, cur_kind) {
@@ -2673,19 +2688,69 @@ impl ViewerState {
             self.loading = false;
             self.error = None;
             self.pending_image = None;
-            let k_clone = key.clone();
-            let kind_c = cur_kind;
-            let tx = self.meta_light_tx.clone();
-            let ctx = self.ui_ctx.clone();
-            self.meta_light_inflight = Some((key.path.clone(), key.page, key.layer));
-            std::thread::spawn(move || {
-                let stamp = crate::worker::file_stamp(&k_clone.path);
-                let res = crate::view_engine::read_lightweight_meta(&k_clone.path, k_clone.page, kind_c);
-                let _ = tx.send((k_clone.path, k_clone.page, k_clone.layer, stamp, res));
-                if let Some(c) = ctx {
-                    c.request_repaint();
+            if self.meta_light_req_tx.is_none() {
+                let (req_tx, req_rx) = mpsc::channel::<(
+                    u64,
+                    PathBuf,
+                    usize,
+                    Option<usize>,
+                    FileKind,
+                    Option<egui::Context>,
+                )>();
+                let latest = std::sync::Arc::clone(&self.meta_light_latest_seq);
+                let tx = self.meta_light_tx.clone();
+                let handle = std::thread::Builder::new()
+                    .name("kakaview-meta-light".into())
+                    .spawn(move || {
+                        while let Ok(mut req) = req_rx.recv() {
+                            while let Ok(next) = req_rx.try_recv() {
+                                req = next;
+                            }
+                            let (seq, path, page, layer, kind, ctx) = req;
+                            let cancelled =
+                                || latest.load(std::sync::atomic::Ordering::Relaxed) != seq;
+                            if cancelled() {
+                                continue;
+                            }
+                            let stamp = crate::worker::file_stamp(&path);
+                            let res = crate::view_engine::read_lightweight_meta_cancellable(
+                                &path, page, kind, &cancelled,
+                            );
+                            if cancelled() {
+                                continue;
+                            }
+                            if tx.send((seq, path, page, layer, stamp, res)).is_err() {
+                                break;
+                            }
+                            if let Some(c) = ctx {
+                                c.request_repaint();
+                            }
+                        }
+                    });
+                match handle {
+                    Ok(h) => {
+                        self.meta_light_worker = Some(h);
+                        self.meta_light_req_tx = Some(req_tx);
+                    }
+                    Err(err) => {
+                        eprintln!("无法启动轻量元信息线程: {err}");
+                    }
                 }
-            });
+            }
+            let seq = self.meta_light_seq;
+            if let Some(tx) = &self.meta_light_req_tx
+                && tx.send((
+                    seq,
+                    key.path.clone(),
+                    key.page,
+                    key.layer,
+                    cur_kind,
+                    self.ui_ctx.clone(),
+                )).is_ok()
+            {
+                self.meta_light_active_seq = seq;
+                self.meta_light_inflight = Some((key.path.clone(), key.page, key.layer));
+            }
             if self.thumb_open {
                 self.submit_thumb_job(&key.path, key.page, 1);
             }
@@ -2835,7 +2900,7 @@ impl ViewerState {
         } else if matches!(kind, FileKind::Pdf | FileKind::AiPdf) {
             self.hi_res_logical_size
                 .or(Some((tex.size()[0] as f32, tex.size()[1] as f32)))
-        } else if matches!(kind, FileKind::Raster | FileKind::Tiff)
+        } else if matches!(kind, FileKind::Raster | FileKind::Psd | FileKind::Tiff)
             && meta.width > 0
             && meta.height > 0
         {
@@ -3005,10 +3070,14 @@ impl ViewerState {
     }
 
     fn drain_lightweight_meta(&mut self) {
-        while let Ok((path, page, layer, stamp, res)) = self.meta_light_rx.try_recv() {
+        while let Ok((seq, path, page, layer, stamp, res)) = self.meta_light_rx.try_recv() {
+            if seq != self.meta_light_active_seq {
+                continue;
+            }
             if self.meta_light_inflight.as_ref() == Some(&(path.clone(), page, layer)) {
                 self.meta_light_inflight = None;
             }
+            self.meta_light_active_seq = 0;
             if !self.stamp_matches_accepted(&path, stamp) {
                 continue;
             }
@@ -3048,6 +3117,9 @@ impl ViewerState {
                     self.loading = false;
                 }
                 Err(err) => {
+                    if err.contains("取消") || err.contains("cancelled") {
+                        continue;
+                    }
                     if decode::is_pdf_password_required_err(&err) || err.contains("PDF_PASSWORD_REQUIRED") {
                         self.loading = false;
                         if self.cancelled_password_paths.contains(&norm_key(&path)) {
@@ -4999,6 +5071,30 @@ impl ViewerState {
         cursor_rel_center: Option<Vec2>,
         canvas_menu_open: bool,
     ) {
+        if self.goto_page_open
+            && ctx.input(|i| {
+                i.events.iter().any(|e| {
+                    matches!(
+                        e,
+                        egui::Event::Key {
+                            key: egui::Key::G,
+                            pressed: true,
+                            modifiers,
+                            ..
+                        } if !modifiers.ctrl && !modifiers.alt
+                    )
+                })
+            })
+        {
+            ctx.input_mut(|i| {
+                i.events
+                    .retain(|e| !matches!(e, egui::Event::Key { key: egui::Key::G, .. }));
+            });
+            self.goto_page_text = (self.page + 1).to_string();
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new("goto-page-reselect"), true));
+            ctx.memory_mut(|m| m.request_focus(egui::Id::new("goto-page-inline-input")));
+            return;
+        }
         // 只有真正的文本输入框聚焦时才拦截键盘；普通按钮获得焦点绝不能吞掉 B / Tab / 方向键等看图快捷键
         let text_focused = ctx.text_edit_focused();
         if text_focused {
@@ -5268,12 +5364,7 @@ impl ViewerState {
                     self.toast(format!("已选中当前列表全部 {n} 个文件"));
                 }
             }
-            "goto_page" => {
-                if self.page_count > 1 && self.kind.is_some_and(FileKind::supports_pages) {
-                    self.goto_page_open = true;
-                    self.goto_page_text = (self.page + 1).to_string();
-                }
-            }
+            "goto_page" => self.open_goto_page(),
             "ps" => {
                 if let Some(p) = self.current_path().map(|p| p.to_path_buf()) {
                     self.open_in_ps(&p);
@@ -5303,6 +5394,33 @@ impl ViewerState {
         if let Some(paths) = dialog.pick_files() {
             self.open_paths(paths);
         }
+    }
+
+    pub fn open_goto_page(&mut self) {
+        if self.current_path().is_none() {
+            return;
+        }
+        self.sync_engine_page_count();
+        let kind = self.kind.unwrap_or_else(|| {
+            self.current_path()
+                .map(decode::detect_kind)
+                .unwrap_or(FileKind::Raster)
+        });
+        self.kind = Some(kind);
+        if !kind.supports_pages() {
+            self.toast("当前文件不是多页文档，无需跳转页码");
+            return;
+        }
+        if self.page_count <= 1 {
+            if self.meta_light_inflight.is_some() {
+                self.toast("正在读取文档页数，请稍候再按 G 跳转");
+            } else {
+                self.toast("当前文档只有 1 页");
+            }
+            return;
+        }
+        self.goto_page_open = true;
+        self.goto_page_text = (self.page + 1).to_string();
     }
 
     pub fn goto_page(&mut self, page_1based: usize) {
@@ -6154,6 +6272,17 @@ impl ViewerState {
     }
 }
 
+impl Drop for ViewerState {
+    fn drop(&mut self) {
+        self.meta_light_latest_seq
+            .store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
+        self.meta_light_req_tx.take();
+        if let Some(handle) = self.meta_light_worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 fn ensure_extension(target: PathBuf, ext: &str) -> PathBuf {
     let matches = target
         .extension()
@@ -6227,12 +6356,9 @@ fn decode_export_rgba_source(
     } else if let Some(li) = layer.filter(|_| kind == FileKind::Psd) {
         decode::decode_psd_single_layer_cancellable(path, li, || true)
             .map(|d| d.rgba.as_ref().clone())
-    } else if kind == FileKind::Psd {
-        decode::decode_psd_cancellable_with_limit(path, false, None, || true)
-            .map(|d| d.rgba.as_ref().clone())
     } else {
-        return decode::decode_uncapped(path, page, kind, 0, &|| true)
-            .map(|d| d.rgba.as_ref().clone());
+        decode::decode_uncapped(path, page, kind, 0, &|| true)
+            .map(|d| d.rgba.as_ref().clone())
     };
     decoded.map(|mut rgba| {
         crate::icc::convert_icc_in_place(path, &mut rgba);
@@ -6428,6 +6554,7 @@ pub fn upload_color_image(
     image: egui::ColorImage,
     name: &str,
 ) -> TextureHandle {
+    let image = crate::view_engine::fit_color_image_to_max_side(ctx, image);
     ctx.load_texture(name.to_string(), image, TextureOptions::LINEAR)
 }
 
@@ -6713,6 +6840,193 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.loop_navigation = false;
         cfg
+    }
+
+    #[test]
+    fn rapid_thumb_clicks_with_list_filter_and_stale_results() {
+        let names: Vec<String> = (0..24).map(|i| format!("pic_{i:02}.png")).collect();
+        let entries: Vec<(&str, u32, u32)> =
+            names.iter().map(|n| (n.as_str(), 640, 480)).collect();
+        let (_t, paths) = make_media(&entries);
+        let ctx = egui::Context::default();
+        let mut st = ViewerState::new(test_config());
+        st.thumb_open = true;
+        st.set_files(paths.clone(), 0);
+
+        let mut rng: u64 = 0x1234_5678_9abc_def0;
+        for step in 0..800u32 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let n = st.files.len();
+            match step % 13 {
+                0 if n > 0 => st.select_thumb_path((rng as usize) % (n + 5), false, false),
+                1 if n > 0 => st.select_thumb_path((rng as usize) % n, true, false),
+                2 if n > 0 => st.select_thumb_path((rng as usize) % n, false, true),
+                3 => st.select_thumb_path(usize::MAX, false, false),
+                4 => {
+                    st.set_search_query("pic_1".into());
+                    st.select_index(0, 1.0);
+                }
+                5 => st.clear_browse_filters(),
+                6 => st.refresh_browse_view(),
+                _ if n > 0 => st.select_index((rng as usize) % n, 1.0),
+                _ => {}
+            }
+            if step % 4 == 0 {
+                st.tick_hi_res_rerender(&ctx);
+                st.drain_results(&ctx);
+            }
+            assert!(st.current_idx.is_none_or(|idx| idx < st.files.len()));
+        }
+
+        st.clear_browse_filters();
+        let target = paths[7].clone();
+        let final_idx = st.files.iter().position(|p| *p == target).unwrap();
+        st.select_thumb_path(final_idx, false, false);
+        st.select_thumb_path(final_idx, false, false);
+        let stale_stamp = crate::worker::file_stamp(&target);
+        let _ = st.meta_light_tx.send((
+            0,
+            target.clone(),
+            0,
+            None,
+            stale_stamp,
+            Err("轻量元信息读取不支持该格式".into()),
+        ));
+        st.drain_lightweight_meta();
+        assert!(st.error.is_none(), "过期 seq 的元信息结果不应触发 Full 回退");
+
+        let loaded = pump_until(&mut st, &ctx, Duration::from_secs(10), |st| {
+            st.current_path() == Some(target.as_path())
+                && st.engine.is_key_active(&target, 0, None)
+                && st.engine.is_ready()
+        });
+        assert!(loaded, "快速连点收敛后当前图应完成解码显示");
+        st.drain_lightweight_meta();
+        assert!(st.meta_light_inflight.is_none());
+        assert_eq!(
+            st.meta_light_worker.as_ref().and_then(|h| h.thread().name()).map(str::to_owned),
+            Some("kakaview-meta-light".to_string())
+        );
+    }
+
+    #[test]
+    fn export_psd_and_psb_source_keeps_native_pixel_dimensions() {
+        use rust_motion_psd::{ColorMode, Compression, PsdBuilder};
+        use rust_motion_psd::builder::PixelData;
+        let dir = TempDir::create("kv-export-psd-native");
+        for (ext, is_psb) in [("psd", false), ("psb", true)] {
+            let path = dir.0.join(format!("native-1440x1920.{ext}"));
+            let (w, h) = (1440u32, 1920u32);
+            let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    rgba.extend_from_slice(&[(x % 251) as u8, (y % 241) as u8, 128, 255]);
+                }
+            }
+            let mut builder = if is_psb {
+                PsdBuilder::new(w, h).version(rust_motion_psd::Version::Psb)
+            } else {
+                PsdBuilder::new(w, h)
+            }
+            .color_mode(ColorMode::Rgb)
+            .compression(Compression::Rle);
+            builder.composite(PixelData::Rgba8(rgba));
+            std::fs::write(&path, builder.to_bytes().unwrap()).unwrap();
+
+            let out = decode_export_rgba_source(&path, 0, FileKind::Psd, None, None, None).unwrap();
+            assert_eq!(out.dimensions(), (w, h), "{ext} 导出原始尺寸必须保持 {w}×{h}");
+            assert_eq!(out.get_pixel(10, 20).0, [10, 20, 128, 255]);
+        }
+    }
+
+    #[test]
+    fn open_goto_page_gives_feedback_and_handles_page_states() {
+        let (_t, paths) = make_media(&[("single.png", 20, 10)]);
+        let mut st = ViewerState::new(test_config());
+        st.set_files(paths, 0);
+        st.open_goto_page();
+        assert!(!st.goto_page_open);
+        assert!(st.toast.as_ref().is_some_and(|t| t.text.contains("不是多页文档")));
+
+        let pdf = _t.0.join("doc.pdf");
+        st.pdf_page_count_hint.insert(pdf.clone(), 8);
+        st.set_files(vec![pdf.clone()], 0);
+        assert_eq!(st.page_count, 8);
+        st.page = 2;
+        st.meta_light_inflight = None;
+        st.open_goto_page();
+        assert!(st.goto_page_open);
+        assert_eq!(st.goto_page_text, "3");
+
+        st.goto_page_open = false;
+        st.page_count = 1;
+        st.pdf_page_count_hint.insert(pdf.clone(), 1);
+        st.meta_light_inflight = Some((pdf, 0, None));
+        st.open_goto_page();
+        assert!(!st.goto_page_open);
+        assert!(st.toast.as_ref().is_some_and(|t| t.text.contains("正在读取文档页数")));
+
+        st.meta_light_inflight = None;
+        st.open_goto_page();
+        assert!(!st.goto_page_open);
+        assert!(st.toast.as_ref().is_some_and(|t| t.text == "当前文档只有 1 页"));
+    }
+
+    #[test]
+    fn thumb_mode_stays_files_for_single_page_documents() {
+        let dir = TempDir::create("kv-thumb-mode");
+        let png = dir.0.join("a.png");
+        image::RgbImage::from_pixel(4, 3, image::Rgb([10, 20, 30]))
+            .save(&png)
+            .unwrap();
+        let ai = dir.0.join("b-single.ai");
+        std::fs::write(&ai, b"%PDF-1.4\nsingle page").unwrap();
+        let pdf = dir.0.join("c-single.pdf");
+        std::fs::write(&pdf, b"%PDF-1.4\nsingle page").unwrap();
+        let tif = dir.0.join("d-single.tif");
+        std::fs::write(&tif, b"not-a-real-tiff").unwrap();
+        let multi_pdf = dir.0.join("e-multi.pdf");
+        std::fs::write(&multi_pdf, b"%PDF-1.4\nmulti page").unwrap();
+        let files = vec![png.clone(), ai.clone(), pdf.clone(), tif.clone(), multi_pdf.clone()];
+
+        let mut st = ViewerState::new(test_config());
+        st.set_files(files, 0);
+        assert_eq!(st.thumb_mode, ThumbStripMode::Files);
+        let idx_of = |st: &ViewerState, p: &PathBuf| st.files.iter().position(|f| f == p).unwrap();
+        let (png_i, ai_i, pdf_i, tif_i, multi_i) = (
+            idx_of(&st, &png),
+            idx_of(&st, &ai),
+            idx_of(&st, &pdf),
+            idx_of(&st, &tif),
+            idx_of(&st, &multi_pdf),
+        );
+
+        st.pdf_page_count_hint.insert(ai.clone(), 1);
+        st.pdf_page_count_hint.insert(pdf.clone(), 1);
+        st.pdf_page_count_hint.insert(multi_pdf.clone(), 5);
+        for idx in [ai_i, pdf_i, tif_i] {
+            st.select_index(idx, 0.0);
+            assert_eq!(st.thumb_mode, ThumbStripMode::Files);
+        }
+
+        st.select_index(multi_i, 0.0);
+        assert_eq!(st.thumb_mode, ThumbStripMode::Files);
+        st.thumb_mode = ThumbStripMode::Pages;
+        st.page_count = 5;
+        st.select_index(png_i, 0.0);
+        assert_eq!(st.thumb_mode, ThumbStripMode::Files);
+        assert_eq!(st.files.len(), 5);
+
+        st.select_index(multi_i, 0.0);
+        assert_eq!(st.thumb_mode, ThumbStripMode::Files);
+        st.thumb_mode = ThumbStripMode::Pages;
+        st.select_index(ai_i, 0.0);
+        assert_eq!(st.thumb_mode, ThumbStripMode::Files);
+
+        st.thumb_mode = ThumbStripMode::Pages;
+        st.page_count = 1;
+        st.reload_current_after_external_change();
+        assert_eq!(st.thumb_mode, ThumbStripMode::Files);
     }
 
     /// 统一的测试造图步骤：在进程+线程唯一的临时目录里按 (文件名, 宽, 高) 生成 PNG/GIF。

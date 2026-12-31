@@ -7,6 +7,7 @@ use std::time::UNIX_EPOCH;
 use rust_motion_psd::PsdFile;
 
 const MAX_CACHED_PSDS: usize = 1;
+const MAX_CACHED_PSD_BYTES: u64 = 128 * 1024 * 1024;
 
 type CacheKey = (PathBuf, u64, i128);
 
@@ -60,7 +61,10 @@ fn lru_insert<K: Clone + Eq + std::hash::Hash, V>(
     val: V,
     max_entries: usize,
 ) {
-    if !map.contains_key(&key) && max_entries > 0 {
+    if max_entries == 0 {
+        return;
+    }
+    if !map.contains_key(&key) {
         while order.len() >= max_entries {
             if let Some(oldest) = order.pop_front() {
                 map.remove(&oldest);
@@ -75,6 +79,31 @@ fn lru_insert<K: Clone + Eq + std::hash::Hash, V>(
 fn lru_touch<K: Clone + Eq>(order: &mut VecDeque<K>, key: &K) {
     order.retain(|k| k != key);
     order.push_back(key.clone());
+}
+
+fn retained_pixel_bytes(file: &PsdFile) -> u64 {
+    let channel_bytes: u64 = file
+        .layers()
+        .iter()
+        .flat_map(|rec| rec.channels.iter())
+        .map(|ch| ch.data.len() as u64)
+        .sum();
+    let block_bytes: u64 = file
+        .global_blocks
+        .iter()
+        .map(|b| b.data.len() as u64)
+        .sum::<u64>()
+        .saturating_add(
+            file.layer_info
+                .iter()
+                .flat_map(|info| info.layers.iter())
+                .flat_map(|rec| rec.blocks.iter())
+                .map(|b| b.data.len() as u64)
+                .sum(),
+        );
+    channel_bytes
+        .saturating_add(block_bytes)
+        .saturating_add(file.image_data.data.len() as u64)
 }
 
 pub fn cached_psd(path: &Path) -> Result<Arc<PsdFile>, String> {
@@ -104,7 +133,10 @@ pub fn cached_psd(path: &Path) -> Result<Arc<PsdFile>, String> {
         }
 
         let data = fs::read(path).map_err(|e| format!("无法读取文件：{e}"))?;
-        let parsed = Arc::new(PsdFile::from_bytes(&data).map_err(|e| format!("PSD 解析失败：{e}"))?);
+        let file = PsdFile::from_bytes(&data).map_err(|e| format!("PSD 解析失败：{e}"))?;
+        drop(data);
+        let retained = retained_pixel_bytes(&file);
+        let parsed = Arc::new(file);
 
         let mut inner = cache().lock().map_err(|e| format!("PSD 缓存锁错误：{e}"))?;
         let inner = &mut *inner;
@@ -113,7 +145,11 @@ pub fn cached_psd(path: &Path) -> Result<Arc<PsdFile>, String> {
             &mut inner.order,
             key.clone(),
             parsed.clone(),
-            MAX_CACHED_PSDS,
+            if retained <= MAX_CACHED_PSD_BYTES {
+                MAX_CACHED_PSDS
+            } else {
+                0
+            },
         );
         Ok(parsed)
     })();
@@ -122,6 +158,14 @@ pub fn cached_psd(path: &Path) -> Result<Arc<PsdFile>, String> {
         inner.inflight.remove(&key);
     }
     result
+}
+
+pub fn is_cached(path: &Path) -> bool {
+    let Ok(key) = cache_key(path) else { return false };
+    cache()
+        .lock()
+        .map(|inner| inner.map.contains_key(&key))
+        .unwrap_or(false)
 }
 
 pub fn cached_psd_file_count() -> usize {
@@ -231,6 +275,25 @@ mod tests {
         release_path(Path::new("D:/nonexistent_kv_dir/NoSuch.psd"));
         let _ = fs::remove_file(&path);
         let _ = fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn large_psd_pixel_payload_is_not_retained_in_cache() {
+        let path = std::env::temp_dir().join(format!("kv-psb-budget-{}.psd", std::process::id()));
+        fs::write(&path, minimal_gray_psd()).unwrap();
+        let key = cache_key(&path).unwrap();
+        let parsed = Arc::new(PsdFile::from_bytes(&fs::read(&path).unwrap()).unwrap());
+
+        {
+            let mut guard = cache().lock().unwrap();
+            guard.map.clear();
+            guard.order.clear();
+            let inner = &mut *guard;
+            lru_insert(&mut inner.map, &mut inner.order, key, parsed, 0);
+            assert_eq!(inner.map.len(), 0, "预算为 0 时大文件条目不得常驻");
+        }
+        assert!(retained_pixel_bytes(&PsdFile::from_bytes(&minimal_gray_psd()).unwrap()) > 0);
+        let _ = fs::remove_file(&path);
     }
 
     #[test]

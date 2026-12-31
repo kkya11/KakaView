@@ -21,7 +21,18 @@ enum CompressionMode {
 struct ZipBandCache {
     y0: u32,
     y1: u32,
+    offset: u64,
     data: Vec<u8>,
+}
+
+struct ZipStream {
+    decomp: flate2::Decompress,
+    input: Vec<u8>,
+    input_base: u64,
+    input_filled: usize,
+    stream_read: u64,
+    out_buf: Vec<u8>,
+    stream_pos: u64,
 }
 
 /// 只读 PSD/PSB 合并图行偏移索引与局部解码器。
@@ -46,6 +57,7 @@ pub struct PsdRowReader {
     read_buf: Vec<u8>,
     row_buf: Vec<u8>,
     zip_cache: Option<ZipBandCache>,
+    zip_stream: Option<ZipStream>,
 }
 
 impl PsdRowReader {
@@ -448,6 +460,7 @@ impl PsdRowReader {
             read_buf: Vec::new(),
             row_buf: vec![0u8; row_bytes],
             zip_cache: None,
+            zip_stream: None,
         })
     }
 
@@ -1027,12 +1040,12 @@ impl PsdRowReader {
         prediction: bool,
         cancel: &dyn Fn() -> bool,
     ) -> Result<(), String> {
-        let rows = (band_end_y - band_y) as usize;
         if let Some(cache) = &self.zip_cache {
-            if cache.y0 == band_y && cache.y1 == band_end_y {
+            if cache.y0 == band_y && cache.y1 == band_end_y && cache.offset == offset {
                 return Ok(());
             }
         }
+        let rows = (band_end_y - band_y) as usize;
         let rb = self.row_bytes;
         let h_usize = self.height as usize;
         let channels = self.channels as usize;
@@ -1053,89 +1066,109 @@ impl PsdRowReader {
         };
         let total_needed =
             ((channels as u64 - 1) * h_usize as u64 + band_end_y as u64) * (rb as u64);
+        let min_needed = u64::from(band_y) * rb as u64;
 
-        self.file
-            .seek(SeekFrom::Start(offset))
-            .map_err(|e| format!("Seek ZIP 流失败：{e}"))?;
-        let mut decomp = flate2::Decompress::new(true);
-        let mut input = vec![0u8; 64 * 1024];
-        let mut input_base = 0u64;
-        let mut input_filled = 0usize;
-        let mut stream_read = 0u64;
-        let mut out_buf = vec![0u8; 256 * 1024];
-        let mut stream_pos = 0u64;
+        let continue_stream = self
+            .zip_stream
+            .as_ref()
+            .is_some_and(|zs| zs.stream_pos <= min_needed);
+        if !continue_stream || self.zip_stream.is_none() {
+            self.file
+                .seek(SeekFrom::Start(offset))
+                .map_err(|e| format!("Seek ZIP 流失败：{e}"))?;
+            self.zip_stream = Some(ZipStream {
+                decomp: flate2::Decompress::new(true),
+                input: vec![0u8; 64 * 1024],
+                input_base: 0,
+                input_filled: 0,
+                stream_read: 0,
+                out_buf: vec![0u8; 256 * 1024],
+                stream_pos: 0,
+            });
+        }
+        let mut zs = self.zip_stream.take().unwrap();
 
-        loop {
-            if cancel() {
-                return Err("已取消".into());
-            }
-            if stream_pos >= total_needed {
-                break;
-            }
-            let in_pos = (decomp.total_in().saturating_sub(input_base)) as usize;
-            if in_pos >= input_filled {
-                if stream_read >= length {
-                    return Err("PSD ZIP 合并图流提前结束".into());
+        let result = (|| -> Result<(), String> {
+            loop {
+                if cancel() {
+                    return Err("已取消".into());
                 }
-                let want = ((length - stream_read).min(input.len() as u64)) as usize;
-                self.file
-                    .read_exact(&mut input[..want])
-                    .map_err(|e| format!("读取 ZIP 合并图数据失败：{e}"))?;
-                stream_read += want as u64;
-                input_base = decomp.total_in();
-                input_filled = want;
-            }
-            let start_idx = (decomp.total_in().saturating_sub(input_base)) as usize;
-            let before_in = decomp.total_in();
-            let before_out = decomp.total_out();
-            let status = decomp
-                .decompress(
-                    &input[start_idx..input_filled],
-                    &mut out_buf,
-                    flate2::FlushDecompress::None,
-                )
-                .map_err(|e| format!("PSD ZIP 解压失败：{e}"))?;
-            let produced = (decomp.total_out().saturating_sub(before_out)) as usize;
-            if produced > 0 {
-                let chunk_start = stream_pos;
-                let chunk_end = stream_pos + produced as u64;
-                for p in 0..channels {
-                    let (t0, t1) = plane_target(p);
-                    let ov0 = chunk_start.max(t0);
-                    let ov1 = chunk_end.min(t1);
-                    if ov0 < ov1 {
-                        let dst_start = p * rows * rb + (ov0 - t0) as usize;
-                        let n = (ov1 - ov0) as usize;
-                        let src_start = (ov0 - chunk_start) as usize;
-                        cache_data[dst_start..dst_start + n]
-                            .copy_from_slice(&out_buf[src_start..src_start + n]);
+                if zs.stream_pos >= total_needed {
+                    break;
+                }
+                let in_pos = (zs.decomp.total_in().saturating_sub(zs.input_base)) as usize;
+                if in_pos >= zs.input_filled {
+                    if zs.stream_read >= length {
+                        return Err("PSD ZIP 合并图流提前结束".into());
+                    }
+                    let want = ((length - zs.stream_read).min(zs.input.len() as u64)) as usize;
+                    self.file
+                        .seek(SeekFrom::Start(offset + zs.stream_read))
+                        .map_err(|e| format!("Seek ZIP 流失败：{e}"))?;
+                    self.file
+                        .read_exact(&mut zs.input[..want])
+                        .map_err(|e| format!("读取 ZIP 合并图数据失败：{e}"))?;
+                    zs.stream_read += want as u64;
+                    zs.input_base = zs.decomp.total_in();
+                    zs.input_filled = want;
+                }
+                let start_idx = (zs.decomp.total_in().saturating_sub(zs.input_base)) as usize;
+                let before_in = zs.decomp.total_in();
+                let before_out = zs.decomp.total_out();
+                let status = zs
+                    .decomp
+                    .decompress(
+                        &zs.input[start_idx..zs.input_filled],
+                        &mut zs.out_buf,
+                        flate2::FlushDecompress::None,
+                    )
+                    .map_err(|e| format!("PSD ZIP 解压失败：{e}"))?;
+                let produced = (zs.decomp.total_out().saturating_sub(before_out)) as usize;
+                if produced > 0 {
+                    let chunk_start = zs.stream_pos;
+                    let chunk_end = chunk_start + produced as u64;
+                    for p in 0..channels {
+                        let (t0, t1) = plane_target(p);
+                        let ov0 = chunk_start.max(t0);
+                        let ov1 = chunk_end.min(t1);
+                        if ov0 < ov1 {
+                            let dst_start = p * rows * rb + (ov0 - t0) as usize;
+                            let n = (ov1 - ov0) as usize;
+                            let src_start = (ov0 - chunk_start) as usize;
+                            cache_data[dst_start..dst_start + n]
+                                .copy_from_slice(&zs.out_buf[src_start..src_start + n]);
+                        }
+                    }
+                    zs.stream_pos = chunk_end;
+                }
+                if status == flate2::Status::StreamEnd {
+                    if zs.stream_pos < total_needed {
+                        return Err("PSD ZIP 合并图解压字节数不足".into());
+                    }
+                    break;
+                }
+                if before_in == zs.decomp.total_in() && produced == 0 {
+                    if start_idx < zs.input_filled || zs.stream_pos >= total_needed {
+                        return Err("PSD ZIP 解压停滞".into());
                     }
                 }
-                stream_pos = chunk_end;
             }
-            if status == flate2::Status::StreamEnd {
-                if stream_pos < total_needed {
-                    return Err("PSD ZIP 合并图解压字节数不足".into());
-                }
-                break;
-            }
-            if before_in == decomp.total_in() && produced == 0 {
-                if start_idx < input_filled || stream_pos >= total_needed {
-                    return Err("PSD ZIP 解压停滞".into());
-                }
-            }
-        }
 
-        if prediction {
-            let w_px = self.width as usize;
-            for row in cache_data.chunks_exact_mut(rb) {
-                unpredict_row(row, w_px, self.depth)?;
+            if prediction {
+                let w_px = self.width as usize;
+                for row in cache_data.chunks_exact_mut(rb) {
+                    unpredict_row(row, w_px, self.depth)?;
+                }
             }
-        }
+            Ok(())
+        })();
+        self.zip_stream = Some(zs);
+        result?;
 
         self.zip_cache = Some(ZipBandCache {
             y0: band_y,
             y1: band_end_y,
+            offset,
             data: cache_data,
         });
         Ok(())

@@ -293,7 +293,172 @@ fn real_samples_if_configured() {
 }
 
 #[test]
+fn badge_text_mapping_by_extension() {
+    assert_eq!(badge::badge_text_for_ext("psd"), Some("PSD"));
+    assert_eq!(badge::badge_text_for_ext("PSD"), Some("PSD"));
+    assert_eq!(badge::badge_text_for_ext("psb"), Some("PSB"));
+    assert_eq!(badge::badge_text_for_ext("PSB"), Some("PSB"));
+    assert_eq!(badge::badge_text_for_ext("ai"), Some("AI"));
+    assert_eq!(badge::badge_text_for_ext("pdf"), Some("PDF"));
+    assert_eq!(badge::badge_text_for_ext("eps"), Some("EPS"));
+    assert_eq!(badge::badge_text_for_ext("svg"), Some("SVG"));
+    assert_eq!(badge::badge_text_for_ext("tif"), Some("TIFF"));
+    assert_eq!(badge::badge_text_for_ext("tiff"), Some("TIFF"));
+    assert_eq!(badge::badge_text_for_ext("png"), None);
+    assert_eq!(badge::badge_text_for_ext("jpg"), None);
+    assert_eq!(badge::badge_text_for_ext("jpeg"), None);
+    assert_eq!(badge::badge_text_for_ext(""), None);
+
+    assert_eq!(badge::badge_text_for_path(PathBuf::from("a/b/PSB.PSB").as_path()), Some("PSB"));
+    assert_eq!(badge::badge_text_for_path(PathBuf::from("a/b/pic.psd").as_path()), Some("PSD"));
+    assert_eq!(badge::badge_text_for_path(PathBuf::from("a/b/pic.png").as_path()), None);
+}
+
+#[test]
+fn badge_composite_pixel_behavior() {
+    for edge in [32u32, 64, 256] {
+        for label in ["PSD", "PSB", "AI", "PDF", "EPS", "SVG", "TIFF"] {
+            let mut img = RgbaImage::from_pixel(edge, edge, image::Rgba([240, 220, 180, 255]));
+            badge::apply_badge(&mut img, label);
+            let corner = img.get_pixel(0, 0).0;
+            assert_eq!(corner, [240, 220, 180, 255], "{label}@{edge} corner changed");
+            let top = img.get_pixel(edge / 2, edge / 8).0;
+            assert_eq!(top, [240, 220, 180, 255], "{label}@{edge} top area changed");
+
+            let mut changed = 0usize;
+            let mut max_lum = 0u32;
+            for y in edge / 2..edge {
+                for x in 0..edge / 2 {
+                    let p = img.get_pixel(x, y).0;
+                    assert_eq!(p[3], 255, "{label}@{edge} alpha changed");
+                    if p != [240, 220, 180, 255] {
+                        changed += 1;
+                    }
+                    let lum = u32::from(p[0]) + u32::from(p[1]) + u32::from(p[2]);
+                    max_lum = max_lum.max(lum);
+                }
+            }
+            assert!(changed > 20, "{label}@{edge} badge region barely changed: {changed}");
+            assert!(max_lum > 720, "{label}@{edge} white text missing: max_lum={max_lum}");
+        }
+    }
+
+    let mut tiny = RgbaImage::from_pixel(8, 8, image::Rgba([10, 20, 30, 40]));
+    badge::apply_badge(&mut tiny, "PSD");
+    assert_eq!(tiny.get_pixel(0, 0).0, [10, 20, 30, 40]);
+
+    let mut transparent = RgbaImage::from_pixel(64, 64, image::Rgba([200, 100, 50, 0]));
+    badge::apply_badge(&mut transparent, "PDF");
+    let p = transparent.get_pixel(4, 60).0;
+    assert!(p[3] > 180, "badge should be opaque over transparent bg: {p:?}");
+    assert_eq!(transparent.get_pixel(0, 0).0, [200, 100, 50, 0]);
+}
+
+fn read_hbitmap_pixels(hbmp: HBITMAP, w: i32, h: i32) -> Vec<[u8; 4]> {
+    unsafe {
+        let dst_dc = windows::Win32::Graphics::Gdi::CreateCompatibleDC(None);
+        let src_dc = windows::Win32::Graphics::Gdi::CreateCompatibleDC(None);
+        let mut bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            bmiColors: [Default::default()],
+        };
+        let mut bits = std::ptr::null_mut();
+        let dib = windows::Win32::Graphics::Gdi::CreateDIBSection(
+            None,
+            &mut bmi,
+            windows::Win32::Graphics::Gdi::DIB_RGB_COLORS,
+            &mut bits,
+            None,
+            0,
+        )
+        .unwrap();
+        let old_dst = windows::Win32::Graphics::Gdi::SelectObject(dst_dc, HGDIOBJ(dib.0));
+        let old_src = windows::Win32::Graphics::Gdi::SelectObject(src_dc, HGDIOBJ(hbmp.0));
+        assert!(windows::Win32::Graphics::Gdi::BitBlt(
+            dst_dc, 0, 0, w, h, Some(src_dc), 0, 0, windows::Win32::Graphics::Gdi::SRCCOPY
+        )
+        .is_ok());
+        let raw = std::slice::from_raw_parts(bits.cast::<u8>(), (w * h * 4) as usize);
+        let out: Vec<[u8; 4]> = raw.chunks_exact(4).map(|c| [c[2], c[1], c[0], c[3]]).collect();
+        windows::Win32::Graphics::Gdi::SelectObject(src_dc, old_src);
+        windows::Win32::Graphics::Gdi::SelectObject(dst_dc, old_dst);
+        let _ = DeleteObject(HGDIOBJ(dib.0));
+        let _ = windows::Win32::Graphics::Gdi::DeleteDC(src_dc);
+        let _ = windows::Win32::Graphics::Gdi::DeleteDC(dst_dc);
+        out
+    }
+}
+
+fn file_thumb_hbitmap(path: &std::path::Path, cx: u32) -> (Vec<[u8; 4]>, i32, i32) {
+    let provider = make_thumb();
+    let wide: Vec<u16> = path
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let init: IInitializeWithFile = provider.cast().unwrap();
+    unsafe { init.Initialize(PCWSTR(wide.as_ptr()), STGM_READ.0 as u32).unwrap() };
+    let mut hbmp = HBITMAP::default();
+    let mut alpha = WTS_ALPHATYPE(0);
+    unsafe { provider.GetThumbnail(cx, &mut hbmp, &mut alpha).unwrap() };
+    let (bw, bh) = check_hbitmap(hbmp);
+    let pixels = read_hbitmap_pixels(hbmp, bw, bh);
+    unsafe { let _ = DeleteObject(HGDIOBJ(hbmp.0)); }
+    drop(init);
+    drop(provider);
+    (pixels, bw, bh)
+}
+
+#[test]
+fn file_thumbnails_carry_badges_distinguishing_psd_psb_and_ai_pdf() {
+    let _guard = lock_com_tests();
+    init_com();
+
+    let psd_bytes = synthetic_psd_bytes();
+    let mut psb_bytes = psd_bytes.clone();
+    psb_bytes[4] = 0;
+    psb_bytes[5] = 2;
+
+    let p_psd = temp_path("psd");
+    let p_psb = temp_path("psb");
+    std::fs::write(&p_psd, &psd_bytes).unwrap();
+    std::fs::write(&p_psb, &psb_bytes).unwrap();
+    let (px_psd, w1, h1) = file_thumb_hbitmap(&p_psd, 128);
+    let (px_psb, w2, h2) = file_thumb_hbitmap(&p_psb, 128);
+    assert_eq!((w1, h1), (w2, h2));
+    assert_ne!(px_psd, px_psb, "PSD and PSB badges must differ");
+    assert!(px_psd.iter().any(|c| c[0] > 245 && c[1] > 245 && c[2] > 245), "PSD white text missing");
+    assert!(px_psb.iter().any(|c| c[0] > 245 && c[1] > 245 && c[2] > 245), "PSB white text missing");
+    let _ = std::fs::remove_file(&p_psd);
+    let _ = std::fs::remove_file(&p_psb);
+
+    let mut ai_px = Vec::new();
+    let mut pdf_px = Vec::new();
+    for (ext, bytes, out) in [
+        ("ai", synthetic_ai7_bytes(), &mut ai_px),
+        ("pdf", synthetic_pdf_bytes(), &mut pdf_px),
+    ] {
+        let p = temp_path(ext);
+        std::fs::write(&p, &bytes).unwrap();
+        let (px, _, _) = file_thumb_hbitmap(&p, 128);
+        assert!(px.iter().any(|c| c[0] > 245 && c[1] > 245 && c[2] > 245), "{ext} white text missing");
+        *out = px;
+        let _ = std::fs::remove_file(&p);
+    }
+    assert_ne!(ai_px, pdf_px);
+}
+
+#[test]
 fn registered_clsid_instantiates_via_registry() {
+
     let _guard = lock_com_tests();
     init_com();
     // Requires HKCU registration (kakaview.exe --register-default); skip in clean CI.
@@ -319,3 +484,5 @@ fn registered_clsid_instantiates_via_registry() {
     unsafe { let _ = DeleteObject(HGDIOBJ(hbmp.0)); }
     let _ = std::fs::remove_file(&path);
 }
+
+

@@ -429,8 +429,7 @@ pub fn draw_toolbar(app: &mut KakaViewApp, ui: &mut Ui, _canvas_rect: Rect) {
     }
     let _ = widgets::tooltip(count_resp.clone(), &tip_txt, tip_shortcut);
     if multi_page && count_resp.clicked() {
-        app.st.goto_page_open = true;
-        app.st.goto_page_text = (app.st.page + 1).to_string();
+        app.st.open_goto_page();
     }
 
     let next_r = Rect::from_center_size(pos2(next_cx, cy), vec2(26.0, BTN_H));
@@ -1109,6 +1108,7 @@ pub fn draw_goto_page_card(app: &mut KakaViewApp, ctx: &egui::Context) {
     let goto_open = app.st.goto_page_open;
     let multi_page = app.st.page_count > 1;
     if goto_open && multi_page {
+        ctx.send_viewport_cmd(egui::ViewportCommand::IMEAllowed(false));
         let pal = theme::active_palette();
         let screen = ctx.content_rect();
         let page_total = app.st.page_count;
@@ -1134,37 +1134,45 @@ pub fn draw_goto_page_card(app: &mut KakaViewApp, ctx: &egui::Context) {
                         .color(pal.ink),
                 );
                 let mut goto_text = app.st.goto_page_text.clone();
-                let edit = row_ui.add(
-                    egui::TextEdit::singleline(&mut goto_text)
-                        .id(Id::new("goto-page-inline-input"))
-                        .font(theme::font_regular(12.0))
-                        .desired_width(44.0),
-                );
+                let input_id = Id::new("goto-page-inline-input");
                 let was_open: bool = ui
                     .ctx()
                     .data(|d| d.get_temp(Id::new("goto-page-was-open")))
                     .unwrap_or(false);
+                let reselect = ui
+                    .ctx()
+                    .data_mut(|d| d.remove_temp::<bool>(Id::new("goto-page-reselect")))
+                    .unwrap_or(false);
+                let need_focus = !was_open || reselect;
+                if need_focus {
+                    let len = goto_text.chars().count();
+                    let mut st = egui::TextEdit::load_state(ui.ctx(), input_id).unwrap_or_default();
+                    st.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                        egui::text::CCursor::new(0),
+                        egui::text::CCursor::new(len),
+                    )));
+                    egui::TextEdit::store_state(ui.ctx(), input_id, st);
+                }
+                let edit = row_ui.add(
+                    egui::TextEdit::singleline(&mut goto_text)
+                        .id(input_id)
+                        .font(theme::font_regular(12.0))
+                        .desired_width(44.0),
+                );
                 ui.ctx().data_mut(|d| {
                     d.insert_temp(Id::new("goto-page-was-open"), true);
                 });
-                if !was_open {
+                if need_focus {
                     edit.request_focus();
-                    let len = goto_text.chars().count();
-                    let ctx_ref = ui.ctx().clone();
-                    if let Some(mut st) =
-                        egui::TextEdit::load_state(&ctx_ref, Id::new("goto-page-inline-input"))
-                    {
-                        st.cursor.set_char_range(Some(egui::text::CCursorRange::two(
-                            egui::text::CCursor::new(0),
-                            egui::text::CCursor::new(len),
-                        )));
-                        egui::TextEdit::store_state(&ctx_ref, Id::new("goto-page-inline-input"), st);
-                    }
+                }
+                goto_text.retain(|c| c.is_ascii_digit());
+                if goto_text.len() > 5 {
+                    goto_text.truncate(5);
                 }
                 app.st.goto_page_text = goto_text;
 
                 row_ui.label(
-                    egui::RichText::new(format!("页 / 共 {page_total} 页"))
+                    egui::RichText::new(format!("/ {page_total} 页"))
                         .font(theme::font_regular(11.0))
                         .color(pal.muted),
                 );

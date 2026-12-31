@@ -1,4 +1,5 @@
 mod ai;
+mod badge;
 mod eps;
 mod input;
 mod pdf;
@@ -96,9 +97,14 @@ fn thumbnail_file(path: &std::path::Path, source: &Source, edge: u32) -> Option<
         .extension()
         .map(|s| s.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
+    let label = badge::badge_text_for_path(path);
     let scaled = |img: RgbaImage| {
+        let mut img = psd::fit_thumbnail(&img, edge);
+        if let Some(label) = label {
+            badge::apply_badge(&mut img, label);
+        }
         let a = has_alpha(&img);
-        (psd::fit_thumbnail(&img, edge), a)
+        (img, a)
     };
     match ext.as_str() {
         "psd" | "psb" => psd::thumbnail(source).map(scaled),

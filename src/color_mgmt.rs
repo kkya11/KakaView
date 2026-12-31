@@ -21,12 +21,13 @@ struct TransformHolder {
     h_tr: isize,
     h_src: isize,
     h_dst: isize,
+    lock: Mutex<()>,
     _src_buf: Vec<u8>,
     _dst_buf: Vec<u8>,
 }
 
-// SAFETY: mscms 的 TranslateBitmapBits 允许在共享 transform 句柄上并发调用；
-// 句柄与 profile 内存的所有权由 Arc<TransformHolder> 独占管理。
+// SAFETY: h_tr / h_src / h_dst 的所有权由 Arc<TransformHolder> 独占管理；
+// TranslateBitmapBits 必须在 lock 保护下串行调用（微软 mscms 不保证 transform 句柄多线程并发安全）。
 unsafe impl Send for TransformHolder {}
 unsafe impl Sync for TransformHolder {}
 
@@ -361,6 +362,7 @@ fn build_transform(src_bytes: Vec<u8>, dst_bytes: Vec<u8>, intent: u32, proof: b
         h_tr,
         h_src,
         h_dst,
+        lock: Mutex::new(()),
         _src_buf: src_bytes,
         _dst_buf: dst_bytes,
     })
@@ -405,6 +407,10 @@ where
             holder
         }
     };
+    let _guard = holder
+        .lock
+        .lock()
+        .map_err(|_| "色彩转换句柄锁异常".to_string())?;
     Ok(f(holder.h_tr))
 }
 
@@ -711,25 +717,28 @@ mod tests {
         }
 
         assert_ne!(held.h_tr, 0);
-        let mut px = [200u8, 30, 20, 255];
-        let ok = unsafe {
-            TranslateBitmapBits(
-                held.h_tr,
-                px.as_ptr() as *const core::ffi::c_void,
-                BM_xBGRQUADS,
-                1,
-                1,
-                4,
-                px.as_mut_ptr() as *mut core::ffi::c_void,
-                BM_xBGRQUADS,
-                4,
-                None,
-                None,
-            )
-            .as_bool()
-        };
-        assert!(ok);
-        assert!(px[0] > 180 && px[2] < 60, "unexpected P3 red after eviction: {px:?}");
+        {
+            let _guard = held.lock.lock().unwrap();
+            let mut px = [200u8, 30, 20, 255];
+            let ok = unsafe {
+                TranslateBitmapBits(
+                    held.h_tr,
+                    px.as_ptr() as *const core::ffi::c_void,
+                    BM_xBGRQUADS,
+                    1,
+                    1,
+                    4,
+                    px.as_mut_ptr() as *mut core::ffi::c_void,
+                    BM_xBGRQUADS,
+                    4,
+                    None,
+                    None,
+                )
+                .as_bool()
+            };
+            assert!(ok);
+            assert!(px[0] > 180 && px[2] < 60, "unexpected P3 red after eviction: {px:?}");
+        }
         drop(held);
     }
 }
