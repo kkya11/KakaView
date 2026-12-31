@@ -150,56 +150,6 @@ fn read_head(path: &Path, n: usize) -> std::io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// PSD 图层目录条目（顶层在前，与 Photoshop 面板顺序一致；包含图层组节点）。
-/// `visible` 为叠加父组可见性后的有效可见性；`depth` 从 0 开始表示树层级。
-#[derive(Clone, Debug)]
-pub struct PsdLayerInfo {
-    pub index: usize,
-    pub name: String,
-    pub depth: usize,
-    pub visible: bool,
-    pub opacity: u8,
-    pub is_group: bool,
-    /// 文件里组面板是否处于收起状态（仅用于初始化界面折叠，不代表图层隐藏）。
-    pub collapsed_by_default: bool,
-}
-
-/// 返回某个图层组节点（`group_index` 为 PSD 图层记录索引）下所有像素图层的记录索引（不含子组本身）。
-pub fn psd_group_pixel_descendants(layers: &[PsdLayerInfo], group_index: usize) -> Vec<usize> {
-    let Some(gpos) = layers.iter().position(|l| l.is_group && l.index == group_index) else {
-        return Vec::new();
-    };
-    let gd = layers[gpos].depth;
-    let mut out = Vec::new();
-    for l in &layers[gpos + 1..] {
-        if l.depth <= gd {
-            break;
-        }
-        if !l.is_group {
-            out.push(l.index);
-        }
-    }
-    out
-}
-
-/// 计算每个像素图层祖先组的不透明度乘积（键为像素图层记录索引）。
-fn group_opacity_factors(layers: &[PsdLayerInfo]) -> std::collections::HashMap<usize, f32> {
-    let mut stack: Vec<(usize, f32)> = Vec::new();
-    let mut out = std::collections::HashMap::new();
-    for l in layers {
-        while stack.last().is_some_and(|&(d, _)| l.depth <= d) {
-            stack.pop();
-        }
-        let parent_opa = stack.last().map(|&(_, o)| o).unwrap_or(1.0);
-        if l.is_group {
-            stack.push((l.depth, parent_opa * f32::from(l.opacity) / 255.0));
-        } else {
-            out.insert(l.index, parent_opa);
-        }
-    }
-    out
-}
-
 #[derive(Clone, Debug, Default)]
 pub struct FileMeta {
     pub width: u32,
@@ -208,7 +158,6 @@ pub struct FileMeta {
     pub color_mode: String,
     pub bit_depth: String,
     pub dpi: String,
-    pub layer_count: usize,
     pub channels: u16,
     pub icc_present: bool,
     pub extra: String,
@@ -224,7 +173,6 @@ pub struct DecodedImage {
     pub rgba: Arc<RgbaImage>,
     pub meta: FileMeta,
     pub kind: FileKind,
-    pub layers: Vec<PsdLayerInfo>,
     pub gif_frames: Vec<GifFrame>,
 }
 
@@ -243,547 +191,89 @@ pub(crate) fn color_mode_name(cm: rust_motion_psd::ColorMode) -> &'static str {
     }
 }
 
-pub fn decode_psd(path: &Path, want_layers: bool) -> Result<DecodedImage, String> {
-    decode_psd_cancellable(path, want_layers, || true)
-}
-
-
-
-fn psd_layer_decode_lock() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
-fn decode_psd_layers_fallback(
-    file: &rust_motion_psd::PsdFile,
-    max_edge: Option<u32>,
-    is_wanted: &impl Fn() -> bool,
-) -> Result<RgbaImage, String> {
-    let doc_w = u32::from(file.header.width);
-    let doc_h = u32::from(file.header.height);
-    if max_edge.is_none() && u64::from(doc_w) * u64::from(doc_h) * 4 > 512 * 1024 * 1024 {
-        return Err("PSD 尺寸过大，无法图层合成预览".into());
-    }
-    crate::psd_compose::compose_layers_bounded(file, max_edge, &|| is_wanted())
+pub fn decode_psd(path: &Path) -> Result<DecodedImage, String> {
+    decode_psd_cancellable(path, None, &|| true)
 }
 
 pub fn decode_psd_cancellable(
     path: &Path,
-    want_layers: bool,
-    is_wanted: impl Fn() -> bool,
-) -> Result<DecodedImage, String> {
-    decode_psd_cancellable_with_limit(path, want_layers, None, is_wanted)
-}
-
-pub fn decode_psd_cancellable_with_limit<F: Fn() -> bool>(
-    path: &Path,
-    want_layers: bool,
     max_edge: Option<u32>,
-    is_wanted: F,
+    is_wanted: &dyn Fn() -> bool,
 ) -> Result<DecodedImage, String> {
     if !is_wanted() {
         return Err("已取消当前图片的解码".into());
     }
-    let default_edge = max_edge.or(if want_layers { None } else { Some(THUMB_EDGE) });
-    if let Some(edge) = default_edge.filter(|edge| *edge > 0) {
-        if let Ok(mut reader) = crate::psd_rows::PsdRowReader::open(path)
-            && reader.has_real_merged_data()
-        {
-            let (w, h) = (reader.width, reader.height);
-            let mut rgba = reader.decode_fit_rgba(edge, || is_wanted())?;
-            if (reader.color_mode == 3 || reader.color_mode == 9)
-                && let Some(icc) = &reader.icc_profile
-            {
-                crate::color_mgmt::rgb_profile_to_srgba(rgba.as_mut(), icc);
-            }
-            if !is_wanted() {
-                return Err("已取消当前图片的解码".into());
-            }
-            let (mut meta, layers) = crate::psd_rows::read_psd_meta_and_layers(path)
-                .unwrap_or_else(|_| {
-                    (
-                        FileMeta {
-                            color_mode: color_mode_name(rust_motion_psd::ColorMode::from_u16(
-                                reader.color_mode,
-                            ))
-                            .into(),
-                            bit_depth: format!("{} 位/通道", reader.depth),
-                            ..FileMeta::default()
-                        },
-                        Vec::new(),
-                    )
-                });
-            meta.width = w;
-            meta.height = h;
-            meta.channels = reader.channels;
-            meta.icc_present = reader.icc_profile.is_some();
-            if let Some((hdpi, _)) = reader.dpi {
-                meta.dpi = format!("{hdpi} DPI");
-            }
-            if reader.has_merged_alpha() {
-                meta.extra = "含透明通道".into();
-            }
-            return Ok(DecodedImage {
-                rgba: Arc::new(rgba),
-                meta,
-                kind: FileKind::Psd,
-                layers: if want_layers { layers } else { Vec::new() },
-                gif_frames: Vec::new(),
-            });
-        }
-        if let Ok(mut image) = crate::psd_preview::decode_composite(path, Some(edge)) {
-            if want_layers {
-                if let Ok((meta, layers)) = crate::psd_rows::read_psd_meta_and_layers(path) {
-                    image.meta = meta;
-                    image.layers = layers;
-                }
-            }
-            image.meta.extra = "合并图分块解码".into();
-            return Ok(image);
-        }
-        if let Ok(file) = read_psd(path) {
-            let bounded = if file.has_real_merged_data().unwrap_or(true) {
-                file.composite_rgba8()
-                    .ok()
-                    .and_then(|comp| RgbaImage::from_raw(comp.width, comp.height, comp.data))
-            } else {
-                decode_psd_layers_fallback(&file, Some(edge), &is_wanted).ok()
-            };
-            if let Some(rgba) = bounded {
-                if !is_wanted() {
-                    return Err("已取消当前图片的解码".into());
-                }
-                let out = if rgba.width().max(rgba.height()) > edge {
-                    resize_rgba_longest_exact(rgba, edge)
-                } else {
-                    rgba
-                };
-                let (mut meta, layers) = crate::psd_rows::read_psd_meta_and_layers(path)
-                    .unwrap_or_else(|_| {
-                        let dw = u32::from(file.header.width);
-                        let dh = u32::from(file.header.height);
-                        (
-                            FileMeta {
-                                width: dw,
-                                height: dh,
-                                page_count: 1,
-                                color_mode: color_mode_name(file.header.color_mode).into(),
-                                bit_depth: format!("{} 位/通道", file.header.depth),
-                                channels: file.header.channels,
-                                ..FileMeta::default()
-                            },
-                            Vec::new(),
-                        )
-                    });
-                meta.extra = "图层合成预览".into();
-                return Ok(DecodedImage {
-                    rgba: Arc::new(out),
-                    meta,
-                    kind: FileKind::Psd,
-                    layers: if want_layers { layers } else { Vec::new() },
-                    gif_frames: Vec::new(),
-                });
-            }
-        }
-    }
-    let file = read_psd(path)?;
-    let doc_w = u32::from(file.header.width);
-    let doc_h = u32::from(file.header.height);
-    let limit = default_edge.filter(|edge| *edge > 0);
-    let has_real_merged = file.has_real_merged_data().unwrap_or(true);
-    let rgba = if has_real_merged {
-        match file.composite_rgba8() {
-            Ok(comp) => RgbaImage::from_raw(comp.width, comp.height, comp.data)
-                .ok_or_else(|| "PSD 像素缓冲长度不匹配".to_string())?,
-            Err(e) => decode_psd_layers_fallback(&file, limit, &is_wanted)
-                .map_err(|fe| format!("合成图解码失败：{e}；图层合成也失败：{fe}"))?,
-        }
-    } else {
-        decode_psd_layers_fallback(&file, limit, &is_wanted)?
-    };
-    if !is_wanted() {
-        return Err("已取消当前图片的解码".into());
-    }
-    let header = &file.header;
-    let mut dpi_str = String::new();
-    if let Some(res) = file.resolution() {
-        dpi_str = format!("{:.0} DPI", res.h_res_fixed as f32 / 65536.0);
-    }
-
-    let layer_records = file.layers();
-    let real_layers = layer_records
-        .iter()
-        .filter(|record| {
-            record.section_type() == rust_motion_psd::tagged::SectionType::Other
-                && record.rect.size().is_ok_and(|(w, h)| w > 0 && h > 0)
-                && record.channels.iter().any(|channel| {
-                    channel.id >= 0 && channel.compression.is_some() && !channel.data.is_empty()
-                })
-        })
-        .count();
-
-    let mut meta = FileMeta {
-        width: doc_w,
-        height: doc_h,
-        page_count: 1,
-        color_mode: color_mode_name(header.color_mode).to_string(),
-        bit_depth: format!("{} 位/通道", header.depth),
-        dpi: dpi_str,
-        layer_count: real_layers,
-        channels: header.channels,
-        icc_present: file.icc_profile().is_some(),
-        extra: String::new(),
-    };
-    if let Some(has_alpha) = file.merged_has_alpha().into() {
-        meta.extra = if has_alpha {
-            "含透明通道".into()
-        } else {
-            String::new()
+    let edge = max_edge.filter(|e| *e > 0).unwrap_or(DISPLAY_EDGE);
+    if let Ok(mut reader) = crate::psd_rows::PsdRowReader::open(path)
+        && reader.has_real_merged_data()
+    {
+        let meta = FileMeta {
+            width: reader.width,
+            height: reader.height,
+            page_count: 1,
+            color_mode: color_mode_name(rust_motion_psd::ColorMode::from_u16(reader.color_mode))
+                .into(),
+            bit_depth: format!("{} 位/通道", reader.depth),
+            dpi: reader
+                .dpi
+                .map(|(hdpi, _)| format!("{hdpi} DPI"))
+                .unwrap_or_default(),
+            icc_present: reader.icc_profile.is_some(),
+            channels: reader.channels,
+            extra: "合并图流式解码".into(),
         };
-    }
-
-    let mut layers = Vec::new();
-    if want_layers && !layer_records.is_empty() {
-        use rust_motion_psd::tagged::SectionType;
-        let tree = file.layer_tree_max_depth(64);
-        fn walk(
-            nodes: &[rust_motion_psd::LayerNode],
-            file: &rust_motion_psd::PsdFile,
-            depth: usize,
-            parent_visible: bool,
-            out: &mut Vec<PsdLayerInfo>,
-        ) {
-            if depth >= 64 {
-                return;
-            }
-            for node in nodes.iter().rev() {
-                let idx = node.index();
-                let rec = &file.layers()[idx];
-                if node.is_group() {
-                    let eff_vis = parent_visible && rec.is_visible();
-                    let start = out.len();
-                    walk(node.children(), file, depth + 1, eff_vis, out);
-                    if out.len() > start {
-                        out.insert(
-                            start,
-                            PsdLayerInfo {
-                                index: idx,
-                                name: rec.name(),
-                                depth,
-                                visible: eff_vis,
-                                opacity: rec.opacity,
-                                is_group: true,
-                                collapsed_by_default: rec.section_type()
-                                    == SectionType::ClosedFolder,
-                            },
-                        );
-                    }
-                } else if rec.section_type() == SectionType::Other
-                    && rec.rect.size().is_ok_and(|(w, h)| w > 0 && h > 0)
-                    && rec.channels.iter().any(|channel| {
-                        channel.id >= 0 && channel.compression.is_some() && !channel.data.is_empty()
-                    })
-                {
-                    out.push(PsdLayerInfo {
-                        index: idx,
-                        name: rec.name(),
-                        depth,
-                        visible: parent_visible && rec.is_visible(),
-                        opacity: rec.opacity,
-                        is_group: false,
-                        collapsed_by_default: false,
-                    });
-                }
-            }
+        let mut rgba = match reader.decode_fit_rgba(edge, is_wanted) {
+            Ok(rgba) => rgba,
+            Err(_) if !is_wanted() => return Err("已取消当前图片的解码".into()),
+            Err(_) => return decode_psd_composite_or_preview(path, edge, is_wanted),
+        };
+        if (reader.color_mode == 3 || reader.color_mode == 9)
+            && let Some(icc) = &reader.icc_profile
+        {
+            crate::color_mgmt::rgb_profile_to_srgba(rgba.as_mut(), icc);
         }
-        walk(&tree, &file, 0, true, &mut layers);
+        if !is_wanted() {
+            return Err("已取消当前图片的解码".into());
+        }
+        return Ok(DecodedImage {
+            rgba: Arc::new(rgba),
+            meta,
+            kind: FileKind::Psd,
+            gif_frames: Vec::new(),
+        });
     }
-
-    drop(file);
-    if !is_wanted() {
-        return Err("已取消当前图片的解码".into());
-    }
-    let out_rgba = match limit.filter(|edge| *edge > 0 && rgba.width().max(rgba.height()) > *edge) {
-        Some(edge) => resize_rgba_longest_exact(rgba, edge),
-        None => rgba,
-    };
-    Ok(DecodedImage {
-        rgba: Arc::new(out_rgba),
-        meta,
-        kind: FileKind::Psd,
-        layers,
-        gif_frames: Vec::new(),
-    })
+    decode_psd_composite_or_preview(path, edge, is_wanted)
 }
 
-fn read_psd(path: &Path) -> Result<std::sync::Arc<rust_motion_psd::PsdFile>, String> {
-    crate::psd_layer_cache::cached_psd(path)
-}
-
-/// 把单个 PSD 图层解成带透明通道的图像（已应用用户蒙版、图层不透明度与隐藏标记）。
-/// `full_doc = true` 时放回完整文档坐标画布；`full_doc = false` 时裁剪到非空像素包围盒并缩到 `thumb_max` 以内（供缩略图栏省内存使用）。
-fn decode_psd_layer_core(
-    file: &rust_motion_psd::PsdFile,
-    layer_index: usize,
-    full_doc: bool,
-    thumb_max: u32,
-    show_hidden_layer: bool,
-    is_wanted: &impl Fn() -> bool,
-) -> Result<(RgbaImage, u32, u32, String), String> {
-    if !is_wanted() {
-        return Err("已取消当前图片的解码".into());
-    }
-    let doc_w = file.header.width as u32;
-    let doc_h = file.header.height as u32;
-    let layer = file
-        .layer(layer_index)
-        .ok_or_else(|| "图层索引越界".to_string())?;
-    if layer.record.section_type() != rust_motion_psd::tagged::SectionType::Other {
-        return Err("这是图层组或分隔标记，请选择组内的具体图层查看".to_string());
-    }
-    let name = layer.name();
-    let lr = {
-        let _guard = psd_layer_decode_lock().lock().unwrap_or_else(|e| e.into_inner());
-        layer
-            .rgba8()
-            .map_err(|e| format!("图层像素解码失败：{e}"))?
-    };
-    let (lw, lh) = (lr.width, lr.height);
-    if lw == 0 || lh == 0 {
-        return Err("该图层没有可显示的像素内容".to_string());
-    }
-
-    // 用户蒙版（user_mask 的 left/top 为文档坐标；FLAG_RELATIVE 时需换算成相对图层左上角的偏移）
-    let (mask_enabled, mask_inv) = match layer.record.layer_mask() {
-        Some(m) if !m.disabled() => (true, m.flags & 4 != 0),
-        _ => (false, false),
-    };
-    let user_mask = if mask_enabled {
-        layer.user_mask().and_then(|r| r.ok())
-    } else {
-        None
-    };
-
-    let (lr_left, lr_top) = (lr.left, lr.top);
-    let mut local = RgbaImage::from_raw(lw, lh, lr.data)
-        .ok_or_else(|| "PSD 图层像素缓冲长度不匹配".to_string())?;
-    let opa = layer.record.opacity as u32;
-    let vis = layer.record.is_visible() || show_hidden_layer;
-    let mut min_x = lw as i32;
-    let mut min_y = lh as i32;
-    let mut max_x = -1i32;
-    let mut max_y = -1i32;
-    if !full_doc || !vis || opa != 255 || user_mask.is_some() {
-        for (x, y, pixel) in local.enumerate_pixels_mut() {
-            if x == 0 && !is_wanted() {
-                return Err("已取消当前图片的解码".into());
-            }
-            let mut a = if !vis {
-                0
-            } else {
-                (u32::from(pixel[3]) * opa / 255) as u8
-            };
-            if let Some(gm) = user_mask.as_ref() {
-                let px = i64::from(lr_left) + i64::from(x) - i64::from(gm.left);
-                let py = i64::from(lr_top) + i64::from(y) - i64::from(gm.top);
-                let mut mv = if px >= 0
-                    && py >= 0
-                    && px < i64::from(gm.width)
-                    && py < i64::from(gm.height)
-                {
-                    gm.data[py as usize * gm.width as usize + px as usize]
-                } else {
-                    gm.default_value
-                };
-                if mask_inv {
-                    mv = 255 - mv;
-                }
-                a = ((a as u32 * mv as u32) / 255) as u8;
-            }
-            pixel[3] = a;
-            if !full_doc && a > 0 {
-                if (x as i32) < min_x {
-                    min_x = x as i32;
-                }
-                if (y as i32) < min_y {
-                    min_y = y as i32;
-                }
-                if (x as i32) > max_x {
-                    max_x = x as i32;
-                }
-                if (y as i32) > max_y {
-                    max_y = y as i32;
-                }
-            }
-        }
-    }
-    if full_doc {
-        if lr_left == 0 && lr_top == 0 && (lw, lh) == (doc_w, doc_h) {
-            return Ok((local, doc_w, doc_h, name));
-        }
-        let mut canvas = RgbaImage::new(doc_w, doc_h);
-        let dst_x0 = lr_left.max(0) as u32;
-        let dst_y0 = lr_top.max(0) as u32;
-        let src_x0 = lr_left.min(0).unsigned_abs();
-        let src_y0 = lr_top.min(0).unsigned_abs();
-        let copy_w = lw.saturating_sub(src_x0).min(doc_w.saturating_sub(dst_x0)) as usize * 4;
-        let copy_h = lh.saturating_sub(src_y0).min(doc_h.saturating_sub(dst_y0));
-        if copy_w > 0 {
-            for y in 0..copy_h {
-                let si = ((src_y0 + y) as usize * lw as usize + src_x0 as usize) * 4;
-                let di = ((dst_y0 + y) as usize * doc_w as usize + dst_x0 as usize) * 4;
-                canvas.as_mut()[di..di + copy_w].copy_from_slice(&local.as_raw()[si..si + copy_w]);
-            }
-        }
-        return Ok((canvas, doc_w, doc_h, name));
-    }
-
-    // 缩略图：裁剪到非空包围盒（带 4px 留白），最长边缩到 thumb_max，既不空也能看清小字/小形状
-    let (cx0, cy0, cw, ch) = if max_x >= min_x && max_y >= min_y {
-        let pad = 4i32;
-        let x0 = (min_x - pad).max(0) as u32;
-        let y0 = (min_y - pad).max(0) as u32;
-        let x1 = ((max_x + pad + 1) as u32).min(lw);
-        let y1 = ((max_y + pad + 1) as u32).min(lh);
-        (
-            x0,
-            y0,
-            x1.saturating_sub(x0).max(1),
-            y1.saturating_sub(y0).max(1),
-        )
-    } else {
-        (0, 0, lw.min(64), lh.min(64))
-    };
-    let cropped = image::imageops::crop_imm(&local, cx0, cy0, cw, ch);
-    let th = if cw.max(ch) > thumb_max {
-        thumbnail_rgba(&*cropped, thumb_max)
-    } else {
-        cropped.to_image()
-    };
-    let (tw, th_h) = (th.width(), th.height());
-    Ok((th, tw, th_h, name))
-}
-
-fn decode_psd_group(
-    file: &rust_motion_psd::PsdFile,
-    layer_index: usize,
-    max_edge: Option<u32>,
-    is_wanted: &impl Fn() -> bool,
-) -> Result<(RgbaImage, String), String> {
-    let tree = file.layer_tree_max_depth(64);
-    fn find_node(
-        nodes: &[rust_motion_psd::LayerNode],
-        index: usize,
-    ) -> Option<&rust_motion_psd::LayerNode> {
-        for node in nodes {
-            if node.index() == index {
-                return Some(node);
-            }
-            if let Some(found) = find_node(node.children(), index) {
-                return Some(found);
-            }
-        }
-        None
-    }
-    let node = find_node(&tree, layer_index).ok_or_else(|| "图层索引越界".to_string())?;
-    if !node.is_group() {
-        return Err("所选图层不是组".to_string());
-    }
-    let name = file
-        .layers()
-        .get(layer_index)
-        .ok_or_else(|| "图层索引越界".to_string())?
-        .name();
-    let image = match max_edge {
-        Some(edge) => {
-            crate::psd_compose::compose_subtree_bounded(file, node, edge, &|| is_wanted())?
-        }
-        None => crate::psd_compose::compose_subtree(file, node, &|| is_wanted())?,
-    };
-    Ok((image, name))
-}
-
-pub fn decode_psd_single_layer(path: &Path, layer_index: usize) -> Result<DecodedImage, String> {
-    decode_psd_single_layer_cancellable(path, layer_index, || true)
-}
-
-pub fn decode_psd_single_layer_cancellable(
+fn decode_psd_composite_or_preview(
     path: &Path,
-    layer_index: usize,
-    is_wanted: impl Fn() -> bool,
+    edge: u32,
+    is_wanted: &dyn Fn() -> bool,
 ) -> Result<DecodedImage, String> {
     if !is_wanted() {
         return Err("已取消当前图片的解码".into());
     }
-    let file = read_psd(path)?;
-    let layer = file
-        .layers()
-        .get(layer_index)
-        .ok_or_else(|| "图层索引越界".to_string())?;
-    let is_group = layer.section_type().is_folder();
-    let (canvas, name) = if is_group {
-        decode_psd_group(&file, layer_index, None, &is_wanted)?
-    } else {
-        let (image, _, _, name) =
-            decode_psd_layer_core(&file, layer_index, true, 0, true, &is_wanted)?;
-        (image, name)
-    };
+    if let Ok(mut image) = crate::psd_preview::decode_composite(path, Some(edge)) {
+        if !is_wanted() {
+            return Err("已取消当前图片的解码".into());
+        }
+        image.meta.extra = "合并图分块解码".into();
+        return Ok(image);
+    }
     if !is_wanted() {
         return Err("已取消当前图片的解码".into());
     }
-    let cw = canvas.width();
-    let ch = canvas.height();
-    let meta = FileMeta {
-        width: cw,
-        height: ch,
-        page_count: 1,
-        color_mode: format!("单图层 · {cw} × {ch} px"),
-        layer_count: 0,
-        extra: format!("图层「{}」", name),
-        ..Default::default()
-    };
-    Ok(DecodedImage {
-        rgba: Arc::new(canvas),
-        meta,
-        kind: FileKind::Psd,
-        layers: Vec::new(),
-        gif_frames: Vec::new(),
-    })
-}
-
-pub fn decode_psd_layer_thumb(path: &Path, layer_index: usize) -> Result<RgbaImage, String> {
-    decode_psd_layer_thumb_cancellable(path, layer_index, || true)
-}
-
-pub fn decode_psd_layer_thumb_cancellable(
-    path: &Path,
-    layer_index: usize,
-    is_wanted: impl Fn() -> bool,
-) -> Result<RgbaImage, String> {
-    if !is_wanted() {
-        return Err("已取消当前图片的解码".into());
+    if let Some(mut preview) = crate::psd_preview::embedded_preview(path) {
+        if preview.rgba.width().max(preview.rgba.height()) > edge {
+            preview.rgba = Arc::new(resize_rgba_longest_exact(
+                Arc::unwrap_or_clone(preview.rgba),
+                edge,
+            ));
+        }
+        preview.meta.extra = "内嵌预览（文件未包含完整合并图，按 P 用 Photoshop 查看原图）".into();
+        return Ok(preview);
     }
-    let file = read_psd(path)?;
-    let is_folder = file
-        .layers()
-        .get(layer_index)
-        .is_some_and(|l| l.section_type().is_folder());
-    let result = if is_folder {
-        decode_psd_group(&file, layer_index, Some(THUMB_EDGE), &is_wanted).map(|(img, _)| {
-            if img.width().max(img.height()) > THUMB_EDGE {
-                thumbnail_rgba(&img, THUMB_EDGE)
-            } else {
-                img
-            }
-        })
-    } else {
-        decode_psd_layer_core(&file, layer_index, false, THUMB_EDGE, false, &is_wanted)
-            .map(|t| t.0)
-    };
-    if is_wanted() {
-        result
-    } else {
-        Err("已取消当前图片的解码".into())
-    }
+    Err("PSD 合并图解码失败，且文件未包含可用的内嵌预览".into())
 }
 
 pub(crate) fn pdfium_mutex() -> &'static Mutex<()> {
@@ -797,18 +287,11 @@ thread_local! {
 
 pub struct PdfiumLockGuard {
     _inner: Option<std::sync::MutexGuard<'static, ()>>,
-    reentrant: bool,
 }
 
 impl Drop for PdfiumLockGuard {
     fn drop(&mut self) {
-        if self.reentrant {
-            PDFIUM_LOCK_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
-        }
-        // _inner drops here (MutexGuard releases lock); decrement after release if non-reentrant
-        if !self.reentrant {
-            PDFIUM_LOCK_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
-        }
+        PDFIUM_LOCK_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
     }
 }
 
@@ -816,11 +299,61 @@ pub(crate) fn lock_pdfium() -> PdfiumLockGuard {
     let depth = PDFIUM_LOCK_DEPTH.with(|d| d.get());
     if depth > 0 {
         PDFIUM_LOCK_DEPTH.with(|d| d.set(depth + 1));
-        return PdfiumLockGuard { _inner: None, reentrant: true };
+        return PdfiumLockGuard { _inner: None };
     }
     let guard = pdfium_mutex().lock().unwrap_or_else(|e| e.into_inner());
     PDFIUM_LOCK_DEPTH.with(|d| d.set(1));
-    PdfiumLockGuard { _inner: Some(guard), reentrant: false }
+    PdfiumLockGuard { _inner: Some(guard) }
+}
+
+pub(crate) fn lock_pdfium_cancellable(
+    is_cancelled: &dyn Fn() -> bool,
+) -> Option<PdfiumLockGuard> {
+    let depth = PDFIUM_LOCK_DEPTH.with(|d| d.get());
+    if depth > 0 {
+        if is_cancelled() {
+            return None;
+        }
+        PDFIUM_LOCK_DEPTH.with(|d| d.set(depth + 1));
+        return Some(PdfiumLockGuard { _inner: None });
+    }
+    loop {
+        match pdfium_mutex().try_lock() {
+            Ok(guard) => {
+                PDFIUM_LOCK_DEPTH.with(|d| d.set(1));
+                return Some(PdfiumLockGuard { _inner: Some(guard) });
+            }
+            Err(std::sync::TryLockError::Poisoned(e)) => {
+                PDFIUM_LOCK_DEPTH.with(|d| d.set(1));
+                return Some(PdfiumLockGuard { _inner: Some(e.into_inner()) });
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if is_cancelled() {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+}
+
+pub(crate) fn lock_pdfium_try() -> Option<PdfiumLockGuard> {
+    let depth = PDFIUM_LOCK_DEPTH.with(|d| d.get());
+    if depth > 0 {
+        PDFIUM_LOCK_DEPTH.with(|d| d.set(depth + 1));
+        return Some(PdfiumLockGuard { _inner: None });
+    }
+    match pdfium_mutex().try_lock() {
+        Ok(guard) => {
+            PDFIUM_LOCK_DEPTH.with(|d| d.set(1));
+            Some(PdfiumLockGuard { _inner: Some(guard) })
+        }
+        Err(std::sync::TryLockError::Poisoned(e)) => {
+            PDFIUM_LOCK_DEPTH.with(|d| d.set(1));
+            Some(PdfiumLockGuard { _inner: Some(e.into_inner()) })
+        }
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
 }
 
 pub(crate) fn pdfium_instance() -> Result<&'static Pdfium, String> {
@@ -883,10 +416,17 @@ fn pdf_password_key(path: &Path) -> String {
     canon.to_string_lossy().to_lowercase()
 }
 
+static PDF_PASSWORD_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub(crate) fn pdf_password_epoch() -> u64 {
+    PDF_PASSWORD_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// 记录某个 PDF 文件的会话密码，后续 `decode_any` / `decode_pdf` 自动使用。
 pub fn set_pdf_password(path: &Path, password: &str) {
     if let Ok(mut map) = pdf_passwords().lock() {
         map.insert(pdf_password_key(path), password.to_string());
+        PDF_PASSWORD_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -894,6 +434,7 @@ pub fn set_pdf_password(path: &Path, password: &str) {
 pub fn clear_pdf_password(path: &Path) {
     if let Ok(mut map) = pdf_passwords().lock() {
         map.remove(&pdf_password_key(path));
+        PDF_PASSWORD_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -942,12 +483,42 @@ fn load_pdf_doc<'a>(
     })
 }
 
+fn load_pdf_doc_cancellable<'a>(
+    pdfium: &'a Pdfium,
+    path: &Path,
+    password: Option<&'a str>,
+    is_wanted: &dyn Fn() -> bool,
+) -> Result<PdfDocument<'a>, String> {
+    if !is_wanted() {
+        return Err("已取消当前页的渲染".into());
+    }
+    let doc = load_pdf_doc(pdfium, path, password)?;
+    if !is_wanted() {
+        return Err("已取消当前页的渲染".into());
+    }
+    Ok(doc)
+}
+
 fn render_pdf_document(
     doc: &PdfDocument<'_>,
     page: usize,
     max_px: u32,
     kind: FileKind,
 ) -> Result<DecodedImage, String> {
+    render_pdf_document_cancellable(doc, page, max_px, kind, &|| true)
+}
+
+fn render_pdf_document_cancellable(
+    doc: &PdfDocument<'_>,
+    page: usize,
+    max_px: u32,
+    kind: FileKind,
+    is_wanted: &dyn Fn() -> bool,
+) -> Result<DecodedImage, String> {
+    let cancelled = || Err("已取消当前页的渲染".to_string());
+    if !is_wanted() {
+        return cancelled();
+    }
     let pages = doc.pages();
     let count = pages.len() as usize;
     if count == 0 {
@@ -957,20 +528,13 @@ fn render_pdf_document(
     let p = pages
         .get(idx)
         .map_err(|e| format!("读取第 {} 页失败：{e}", idx + 1))?;
+    if !is_wanted() {
+        return cancelled();
+    }
     let pw = p.width().value.max(1.0);
     let ph = p.height().value.max(1.0);
     let scale = (max_px as f32 / pw.max(ph)).min(24.0);
-    let extra = if kind == FileKind::AiPdf {
-        format!(
-            "第 {} / {} 页 · {:.0} × {:.0} pt · AI PDF（当前 PDFium 不提供 OCG 图层接口）",
-            idx + 1,
-            count,
-            pw,
-            ph
-        )
-    } else {
-        format!("第 {} / {} 页 · {:.0} × {:.0} pt", idx + 1, count, pw, ph)
-    };
+    let extra = format!("第 {} / {} 页 · {:.0} × {:.0} pt", idx + 1, count, pw, ph);
     let meta = FileMeta {
         width: (pw * scale).round().max(1.0) as u32,
         height: (ph * scale).round().max(1.0) as u32,
@@ -982,25 +546,36 @@ fn render_pdf_document(
         rgba: Arc::new(img),
         meta,
         kind,
-        layers: Vec::new(),
         gif_frames: Vec::new(),
     };
 
     // 有些大型页面的大部分成本来自源图像解压，降低渲染尺寸也几乎一样慢。
     // 直接使用文档提供的预览，避免为第一帧完整绘制页面两次。
-    if max_px <= THUMB_EDGE
-        && let Some(provisional) = embedded_pdf_preview(&p, kind, max_px, meta.clone())
-    {
-        return Ok(provisional);
+    if max_px <= THUMB_EDGE {
+        if !is_wanted() {
+            return cancelled();
+        }
+        if let Some(provisional) = embedded_pdf_preview(&p, kind, max_px, meta.clone()) {
+            return Ok(provisional);
+        }
     }
 
+    if !is_wanted() {
+        return cancelled();
+    }
     let config = PdfRenderConfig::new()
         .scale_page_by_factor(scale)
         .render_annotations(crate::config::pdf_render_annotations_enabled());
     let bmp = p
         .render_with_config(&config)
         .map_err(|e| format!("PDF 渲染失败：{e}"))?;
+    if !is_wanted() {
+        return cancelled();
+    }
     let img = bmp.as_image().into_rgba8();
+    if !is_wanted() {
+        return cancelled();
+    }
     Ok(decoded(img, meta))
 }
 
@@ -1028,13 +603,39 @@ fn embedded_pdf_preview(
         rgba: Arc::new(rgba),
         meta,
         kind,
-        layers: Vec::new(),
         gif_frames: Vec::new(),
     })
 }
 
 pub fn decode_pdf(path: &Path, page: usize, max_px: u32) -> Result<DecodedImage, String> {
     decode_pdf_with_password(path, page, max_px, get_pdf_password(path).as_deref())
+}
+
+pub(crate) fn decode_pdf_cancellable(
+    path: &Path,
+    page: usize,
+    max_px: u32,
+    is_wanted: &dyn Fn() -> bool,
+) -> Result<DecodedImage, String> {
+    let cancelled = || Err("已取消当前页的渲染".to_string());
+    if !is_wanted() {
+        return cancelled();
+    }
+    let Some(_guard) = lock_pdfium_cancellable(&|| !is_wanted()) else {
+        return cancelled();
+    };
+    if !is_wanted() {
+        return cancelled();
+    }
+    let pdfium = pdfium_instance()?;
+    let pw_opt = get_pdf_password(path);
+    let doc = load_pdf_doc_cancellable(pdfium, path, pw_opt.as_deref(), is_wanted)?;
+    let detected = detect_kind(path);
+    let kind = match detected {
+        FileKind::Pdf | FileKind::AiPdf => detected,
+        _ => FileKind::Pdf,
+    };
+    render_pdf_document_cancellable(&doc, page, max_px, kind, is_wanted)
 }
 
 /// 使用指定密码（或 `None`）解码 PDF / AI PDF 的指定页。
@@ -1063,7 +664,12 @@ pub(crate) fn decode_pdf_progressive(
     is_wanted: impl Fn() -> bool,
 ) -> Result<DecodedImage, String> {
     let decode_started = Instant::now();
-    let guard = lock_pdfium();
+    let Some(guard) = lock_pdfium_cancellable(&|| !is_wanted()) else {
+        return Err("已取消当前页的渲染".into());
+    };
+    if !is_wanted() {
+        return Err("已取消当前页的渲染".into());
+    }
     const MAX_EDGE: u32 = 3200;
     const AI_GHOSTSCRIPT_MIN_BYTES: u64 = 64 * 1024 * 1024;
     const EMBEDDED_PREVIEW_MIN_BYTES: u64 = 32 * 1024 * 1024;
@@ -1077,7 +683,7 @@ pub(crate) fn decode_pdf_progressive(
 
     let pdfium = pdfium_instance()?;
     let pw = get_pdf_password(path);
-    let doc = load_pdf_doc(pdfium, path, pw.as_deref())?;
+    let doc = load_pdf_doc_cancellable(pdfium, path, pw.as_deref(), &is_wanted)?;
     crate::perf::mark("pdfium-load", path, decode_started);
     let (page_index, page_count, page_width, page_height, embedded_preview) = {
         let pages = doc.pages();
@@ -1097,7 +703,7 @@ pub(crate) fn decode_pdf_progressive(
             height: (page_height * scale).round().max(1.0) as u32,
             page_count,
             extra: format!(
-                "第 {} / {} 页 · {:.0} × {:.0} pt · AI PDF（PDFium 未提供 OCG 图层接口）",
+                "第 {} / {} 页 · {:.0} × {:.0} pt",
                 page_index + 1,
                 page_count,
                 page_width,
@@ -1110,7 +716,11 @@ pub(crate) fn decode_pdf_progressive(
             page_count,
             page_width,
             page_height,
-            embedded_pdf_preview(&pdf_page, kind, MAX_EDGE, meta),
+            if is_wanted() {
+                embedded_pdf_preview(&pdf_page, kind, MAX_EDGE, meta)
+            } else {
+                None
+            },
         )
     };
     crate::perf::mark("embedded-preview-extract", path, decode_started);
@@ -1144,19 +754,23 @@ pub(crate) fn decode_pdf_progressive(
         if !is_wanted() {
             return Err("已取消当前页的渲染".into());
         }
-        let _guard = lock_pdfium();
-        let doc = load_pdf_doc(pdfium, path, pw.as_deref())?;
+        let Some(_guard) = lock_pdfium_cancellable(&|| !is_wanted()) else {
+            return Err("已取消当前页的渲染".into());
+        };
+        let doc = load_pdf_doc_cancellable(pdfium, path, pw.as_deref(), &is_wanted)?;
         crate::perf::mark("pdfium-reload", path, decode_started);
-        return render_pdf_document(&doc, page, MAX_EDGE, kind);
+        return render_pdf_document_cancellable(&doc, page, MAX_EDGE, kind, &is_wanted);
     }
     if !is_wanted() {
         return Err("已取消当前页的渲染".into());
     }
 
-    let _guard = lock_pdfium();
-    let doc = load_pdf_doc(pdfium, path, pw.as_deref())?;
+    let Some(_guard) = lock_pdfium_cancellable(&|| !is_wanted()) else {
+        return Err("已取消当前页的渲染".into());
+    };
+    let doc = load_pdf_doc_cancellable(pdfium, path, pw.as_deref(), &is_wanted)?;
     crate::perf::mark("pdfium-reload", path, decode_started);
-    render_pdf_document(&doc, page, MAX_EDGE, kind)
+    render_pdf_document_cancellable(&doc, page, MAX_EDGE, kind, &is_wanted)
 }
 
 fn render_large_ai_pdf_with_ghostscript(
@@ -1261,8 +875,7 @@ fn render_large_ai_pdf_with_ghostscript(
                             ..Default::default()
                         },
                         kind: FileKind::AiPdf,
-                        layers: Vec::new(),
-                        gif_frames: Vec::new(),
+                                        gif_frames: Vec::new(),
                     })));
                 }
                 Ok(None) => {
@@ -1278,7 +891,11 @@ fn render_large_ai_pdf_with_ghostscript(
                     }
                     std::thread::sleep(Duration::from_millis(12));
                 }
-                Err(_) => return Some(Ok(None)),
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Some(Ok(None));
+                }
             }
         }
     })();
@@ -1340,7 +957,6 @@ pub fn decode_svg(path: &Path, max_px: u32) -> Result<DecodedImage, String> {
         rgba: Arc::new(img),
         meta,
         kind: FileKind::Svg,
-        layers: Vec::new(),
         gif_frames: Vec::new(),
     })
 }
@@ -1357,7 +973,7 @@ pub fn decode_vector_for_zoom(
             decode_pdf_with_password(path, page, max_px.min(8192), get_pdf_password(path).as_deref())
         }
         FileKind::Svg => decode_svg(path, max_px.min(8192)),
-        _ => decode_any(path, page, true, None),
+        _ => decode_any(path, page, true),
     }
 }
 
@@ -1452,8 +1068,7 @@ fn decode_raster_cancellable<F: Fn() -> bool>(
             rgba: first,
             meta,
             kind: FileKind::Raster,
-            layers: Vec::new(),
-            gif_frames: frames,
+                gif_frames: frames,
         });
     }
     if full
@@ -1535,8 +1150,7 @@ fn decode_raster_cancellable<F: Fn() -> bool>(
             rgba: Arc::new(rgba),
             meta,
             kind,
-            layers: Vec::new(),
-            gif_frames: Vec::new(),
+                gif_frames: Vec::new(),
         })
     })();
 
@@ -1653,7 +1267,6 @@ fn decode_gif(path: &Path) -> Result<DecodedImage, String> {
         rgba: first,
         meta,
         kind: FileKind::Gif,
-        layers: Vec::new(),
         gif_frames: out,
     })
 }
@@ -1829,10 +1442,6 @@ fn parse_bounding_box(text: &str) -> Option<(f32, f32, f32, f32)> {
         }
     }
     hi_res.or(bb)
-}
-
-pub fn render_ai_eps(path: &Path, full: bool) -> Result<DecodedImage, String> {
-    render_ai_eps_cancellable(path, full, &|| false)
 }
 
 pub fn render_ai_eps_cancellable(
@@ -2440,7 +2049,6 @@ fn run_gs_inner(
         rgba: Arc::new(trimmed),
         meta,
         kind,
-        layers: Vec::new(),
         gif_frames: Vec::new(),
     })
 }
@@ -2492,85 +2100,30 @@ pub fn decode_any(
     path: &Path,
     page: usize,
     full: bool,
-    layer_index: Option<usize>,
 ) -> Result<DecodedImage, String> {
-    decode_any_cancellable(path, page, full, layer_index, || true)
+    decode_any_cancellable(path, page, full, || true)
 }
 
 /// Decode with a cooperative cancellation callback. Formats whose decoder is a single
-/// blocking call are checked before and after that call. PSD composition and vector
-/// paths also use the checks between their major phases.
+/// blocking call are checked before and after that call. PSD and vector paths also use
+/// the checks between their major phases.
 pub fn decode_any_cancellable(
     path: &Path,
     page: usize,
     full: bool,
-    layer_index: Option<usize>,
     is_wanted: impl Fn() -> bool,
 ) -> Result<DecodedImage, String> {
     if !is_wanted() {
         return Err("已取消当前图片的解码".into());
     }
-    const PSD_STREAMING_THRESHOLD: u64 = 256 * 1024 * 1024;
-    const PSD_FALLBACK_LIMIT: u64 = 1024 * 1024 * 1024;
-    let max_px = if full { 3200 } else { THUMB_EDGE };
-    if let Some(li) = layer_index {
-        if detect_kind(path) == FileKind::Psd {
-            let result = decode_psd_single_layer_cancellable(path, li, &is_wanted).map(|mut d| {
-                if d.rgba.width().max(d.rgba.height()) > max_px {
-                    d.rgba = Arc::new(resize_rgba_longest_exact(
-                        Arc::unwrap_or_clone(d.rgba),
-                        max_px,
-                    ));
-                }
-                d
-            });
-            return if is_wanted() { result } else { Err("已取消当前图片的解码".into()) };
-        }
-        return Err("当前文件格式不支持单独查看图层".to_string());
-    }
+    let max_px = if full { DISPLAY_EDGE } else { THUMB_EDGE };
     let result = match detect_kind(path) {
-        FileKind::Psd if full => {
-            let file_size = fs::metadata(path)
-                .map(|metadata| metadata.len())
-                .unwrap_or(0);
-            let dims = crate::psd_preview::dimensions(path);
-            let pixels = dims.map(|(width, height)| u64::from(width) * u64::from(height));
-            let use_bounded_composite = file_size >= PSD_STREAMING_THRESHOLD
-                || pixels.is_some_and(|count| count > 16_000_000);
-            if !use_bounded_composite {
-                decode_psd_cancellable_with_limit(path, true, Some(3200), &is_wanted)
-            } else {
-                match decode_psd_cancellable_with_limit(path, true, Some(3200), &is_wanted) {
-                    Ok(mut image) => {
-                        image.meta.extra = "大型 PSD/PSB · 快速合成图，图层面板未读取".into();
-                        Ok(image)
-                    }
-                    Err(stream_error)
-                        if file_size <= PSD_FALLBACK_LIMIT
-                            && pixels.is_none_or(|count| {
-                                count <= crate::psd_preview::MAX_COMPOSITE_PIXELS
-                            }) =>
-                    {
-                        decode_psd_cancellable_with_limit(path, true, Some(3200), &is_wanted).map_err(|fallback_error| {
-                            format!("{stream_error}；完整 PSD 解码也失败：{fallback_error}")
-                        })
-                    }
-                    Err(error) => crate::psd_preview::embedded_preview(path)
-                        .map(|mut preview| {
-                            preview.meta.extra = format!(
-                                "{} · 超大 PSD 使用内嵌预览，避免一次分配完整像素",
-                                preview.meta.extra
-                            );
-                            preview
-                        })
-                        .ok_or(error),
-                }
-            }
-        }
-        FileKind::Psd => decode_psd_cancellable(path, false, &is_wanted),
-        FileKind::Pdf | FileKind::AiPdf => decode_pdf(path, page, max_px),
+        FileKind::Psd => decode_psd_cancellable(path, Some(max_px), &is_wanted),
+        FileKind::Pdf | FileKind::AiPdf => decode_pdf_cancellable(path, page, max_px, &is_wanted),
         FileKind::Tiff => crate::tiff_pages::decode_tiff_frame(path, page, max_px),
-        FileKind::AiEps | FileKind::Eps => render_ai_eps(path, full),
+        FileKind::AiEps | FileKind::Eps => {
+            render_ai_eps_cancellable(path, full, &|| !is_wanted())
+        }
         FileKind::Svg => decode_svg(path, max_px),
         _ => decode_raster_cancellable(path, full, &is_wanted),
     };
@@ -2583,7 +2136,66 @@ pub fn decode_any_cancellable(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pdf_password_change_bumps_password_epoch() {
+        let path = Path::new("test-password-epoch-kaka.pdf");
+        let e0 = pdf_password_epoch();
+        set_pdf_password(path, "secret-one");
+        let e1 = pdf_password_epoch();
+        assert!(e1 > e0, "set_pdf_password must bump epoch ({e0} -> {e1})");
+        clear_pdf_password(path);
+        let e2 = pdf_password_epoch();
+        assert!(e2 > e1, "clear_pdf_password must bump epoch ({e1} -> {e2})");
+    }
+
     use super::*;
+
+    #[test]
+    fn lock_pdfium_cancellable_aborts_while_another_thread_holds_lock() {
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _guard = lock_pdfium();
+            let _ = ready_tx.send(());
+            std::thread::sleep(Duration::from_millis(1500));
+        });
+        ready_rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        let started = Instant::now();
+        let got = lock_pdfium_cancellable(&|| started.elapsed() > Duration::from_millis(120));
+        let waited = started.elapsed();
+        assert!(got.is_none(), "expected None once cancelled while lock is held");
+        assert!(
+            waited < Duration::from_millis(900),
+            "lock_pdfium_cancellable waited {waited:?} for a busy PDFium lock instead of aborting promptly"
+        );
+        holder.join().unwrap();
+    }
+
+    #[test]
+    fn eps_decode_any_cancellable_honors_is_wanted() {
+        if find_ghostscript().is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("kv-eps-cancel-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("slow.eps");
+        fs::write(
+            &src,
+            b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 100 100\n0 1 400000000 { pop } for\n0 0 100 100 rectfill\nshowpage\n",
+        )
+        .unwrap();
+        let started = Instant::now();
+        let res = decode_any_cancellable(&src, 0, false, &|| {
+            started.elapsed() < Duration::from_millis(250)
+        });
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "cancelled EPS decode ignored is_wanted: elapsed={elapsed:?} result_err={:?}",
+            res.err()
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn exif_orientation_2x3_matches_reference_pixels() {
@@ -2654,8 +2266,8 @@ mod tests {
     }
 
     #[test]
-    fn psd_with_limit_respects_explicit_max_edge_and_layers_fallback() {
-        use rust_motion_psd::builder::{LayerSpec, PixelData};
+    fn psd_with_limit_respects_explicit_max_edge() {
+        use rust_motion_psd::builder::PixelData;
         use rust_motion_psd::{ColorMode, Compression, PsdBuilder};
 
         let dir = std::env::temp_dir().join(format!("kv-psd-limit-test-{}", std::process::id()));
@@ -2674,15 +2286,21 @@ mod tests {
         let p1 = dir.join("merged.psd");
         std::fs::write(&p1, b.to_bytes().unwrap()).unwrap();
 
-        let scaled = decode_psd_cancellable_with_limit(&p1, false, Some(1024), || true).unwrap();
+        let scaled = decode_psd_cancellable(&p1, Some(1024), &|| true).unwrap();
         assert_eq!(scaled.rgba.width(), 1024);
         assert_eq!(scaled.rgba.height(), 512);
+        assert_eq!((scaled.meta.width, scaled.meta.height), (w, h));
 
-        let thumb_default = decode_psd_cancellable(&p1, false, || true).unwrap();
-        assert_eq!(thumb_default.rgba.width().max(thumb_default.rgba.height()), THUMB_EDGE);
+        let full = decode_psd(&p1).unwrap();
+        assert_eq!(full.rgba.width().max(full.rgba.height()), DISPLAY_EDGE.min(w.max(h)));
+        assert_eq!((full.meta.width, full.meta.height), (w, h));
+
+        let thumb = decode_any_cancellable(&p1, 0, false, &|| true).unwrap();
+        assert_eq!(thumb.rgba.width().max(thumb.rgba.height()), THUMB_EDGE);
+        assert_eq!((thumb.meta.width, thumb.meta.height), (w, h));
 
         let mut b2 = PsdBuilder::new(w, h).color_mode(ColorMode::Rgb).compression(Compression::Rle);
-        b2.push_layer(LayerSpec::new(
+        b2.push_layer(rust_motion_psd::builder::LayerSpec::new(
             "bg",
             0,
             0,
@@ -2691,23 +2309,17 @@ mod tests {
             PixelData::Rgba8((0..w * h).flat_map(|_| [200u8, 50, 60, 255]).collect()),
         ));
         let p2 = dir.join("layers_only.psd");
-        let bytes2 = b2.to_bytes().unwrap();
-        std::fs::write(&p2, &bytes2).unwrap();
-
-        if let Ok(parsed) = rust_motion_psd::PsdFile::from_bytes(&bytes2)
-            && !parsed.has_real_merged_data().unwrap_or(true)
-        {
-            let out = decode_psd_cancellable_with_limit(&p2, true, Some(1024), || true).unwrap();
-            assert_eq!(out.rgba.width(), 1024);
-            assert_eq!(out.rgba.height(), 512);
-            assert_eq!(out.rgba.get_pixel(10, 10).0, [200, 50, 60, 255]);
+        std::fs::write(&p2, b2.to_bytes().unwrap()).unwrap();
+        if let Ok(out) = decode_psd_cancellable(&p2, Some(1024), &|| true) {
+            assert!(out.rgba.width().max(out.rgba.height()) <= 1024);
+            assert_eq!((out.meta.width, out.meta.height), (w, h));
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn large_psb_preview_bounds_pixels_and_keeps_native_meta() {
-        use rust_motion_psd::builder::{LayerSpec, PixelData};
+        use rust_motion_psd::builder::PixelData;
         use rust_motion_psd::{Compression, PsdBuilder, Version};
 
         let dir = std::env::temp_dir().join(format!("kv-psb-preview-test-{}", std::process::id()));
@@ -2719,43 +2331,15 @@ mod tests {
             .compression(Compression::Rle);
         b.composite(PixelData::Rgba8(vec![200; (w * h * 4) as usize]));
         std::fs::write(&path, b.to_bytes().unwrap()).unwrap();
-        crate::psd_layer_cache::clear_cache();
 
-        let full = decode_any_cancellable(&path, 0, true, None, || true).unwrap();
+        let full = decode_any_cancellable(&path, 0, true, &|| true).unwrap();
         assert_eq!((full.meta.width, full.meta.height), (w, h));
         assert!(u64::from(full.rgba.width()) * u64::from(full.rgba.height()) <= 3200 * 3200);
-        assert!(!crate::psd_layer_cache::is_cached(&path));
 
-        let thumb = decode_any_cancellable(&path, 0, false, None, || true).unwrap();
+        let thumb = decode_any_cancellable(&path, 0, false, &|| true).unwrap();
         assert_eq!((thumb.meta.width, thumb.meta.height), (w, h));
         assert_eq!(thumb.rgba.width().max(thumb.rgba.height()), THUMB_EDGE);
-        assert!(!crate::psd_layer_cache::is_cached(&path));
-        let _ = std::fs::remove_file(&path);
 
-        let layer_path = dir.join("layer.psb");
-        let (lw, lh) = (900u32, 1200u32);
-        let mut lb = PsdBuilder::new(lw, lh)
-            .version(Version::Psb)
-            .compression(Compression::Rle);
-        lb.push_layer(LayerSpec::new(
-            "bg",
-            0,
-            0,
-            lw,
-            lh,
-            PixelData::Rgba8(vec![180; (lw * lh * 4) as usize]),
-        ));
-        std::fs::write(&layer_path, lb.to_bytes().unwrap()).unwrap();
-
-        let layer = decode_any_cancellable(&layer_path, 0, true, Some(0), || true).unwrap();
-        assert_eq!((layer.meta.width, layer.meta.height), (lw, lh));
-        assert!(u64::from(layer.rgba.width()) * u64::from(layer.rgba.height()) <= 3200 * 3200);
-
-        let overlay = decode_psd_layers_composite_bounded(&layer_path, &[0], Some(600), &|| true).unwrap();
-        assert_eq!((overlay.meta.width, overlay.meta.height), (lw, lh));
-        assert!(u64::from(overlay.rgba.width()) * u64::from(overlay.rgba.height()) <= 600 * 600);
-
-        crate::psd_layer_cache::clear_cache();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2865,7 +2449,7 @@ mod tests {
             r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100"><rect width="200" height="100" fill="#3366cc"/></svg>"##,
         )
         .unwrap();
-        let normal = decode_any(&svg_path, 0, true, None).unwrap();
+        let normal = decode_any(&svg_path, 0, true).unwrap();
         assert_eq!((normal.meta.width, normal.meta.height), (200, 100));
         assert_eq!(
             (normal.rgba.width(), normal.rgba.height()),
@@ -2923,7 +2507,7 @@ mod tests {
         let pdf_path = dir.join("encrypted.pdf");
         fs::write(&pdf_path, &bytes).unwrap();
 
-        let err = decode_any(&pdf_path, 0, true, None)
+        let err = decode_any(&pdf_path, 0, true)
             .err()
             .expect("encrypted PDF without password must fail");
         assert!(is_pdf_password_required_err(&err), "unexpected err: {err}");
@@ -2935,7 +2519,7 @@ mod tests {
 
         set_pdf_password(&pdf_path, "secret123");
         assert_eq!(get_pdf_password(&pdf_path).as_deref(), Some("secret123"));
-        let decoded = decode_any(&pdf_path, 0, true, None).unwrap();
+        let decoded = decode_any(&pdf_path, 0, true).unwrap();
         assert_eq!(decoded.meta.page_count, 1);
         assert!(decoded.rgba.width() >= 800);
         let zoomed = decode_vector_for_zoom(&pdf_path, 0, 2000).unwrap();
@@ -3048,7 +2632,7 @@ fn decode_wic_raster(
     if !is_wanted() {
         return Err("已取消当前图片的解码".into());
     }
-    let mut dec = crate::region_decoder::RegionDecoder::open(path, 0, None, 1.0, None)
+    let mut dec = crate::region_decoder::RegionDecoder::open(path, 0, 1.0, None)
         .map_err(|e| format!("WIC 无法打开图片：{e}"))?;
     let (lw, lh) = dec.logical_size();
     if lw == 0 || lh == 0 {
@@ -3092,13 +2676,11 @@ fn decode_wic_raster(
             color_mode: "RGB 颜色".into(),
             bit_depth: "8 位/通道".into(),
             dpi: String::new(),
-            layer_count: 0,
             channels: 4,
             icc_present,
             extra: "WIC 解码".into(),
         },
         kind: FileKind::Raster,
-        layers: Vec::new(),
         gif_frames: Vec::new(),
     })
 }
@@ -3172,8 +2754,7 @@ fn decode_raster_uncapped(
             },
             rgba: Arc::new(rgba),
             kind: FileKind::Raster,
-            layers: Vec::new(),
-            gif_frames: Vec::new(),
+                gif_frames: Vec::new(),
         })
     })();
 
@@ -3218,37 +2799,21 @@ pub fn decode_uncapped(
             Ok(decoded)
         }
         FileKind::Psd => {
-            if let Some((w, h)) = crate::psd_preview::dimensions(path) {
+            let has_real_merged = crate::psd_rows::PsdRowReader::open(path)
+                .map(|r| r.has_real_merged_data())
+                .unwrap_or(true);
+            if has_real_merged && let Some((w, h)) = crate::psd_preview::dimensions(path) {
                 check_uncapped_pixels(w, h)?;
             }
-            let limit = if max_edge == 0 { None } else { Some(max_edge) };
-            if let Ok(mut reader) = crate::psd_rows::PsdRowReader::open(path)
-                && reader.has_real_merged_data()
-            {
-                let (w, h) = (reader.width, reader.height);
-                let rgba = if let Some(edge) = limit {
-                    reader.decode_fit_rgba(edge, || is_wanted())?
-                } else {
-                    reader
-                        .decode_region_rgba_cancellable(0, 0, w, h, &|| !is_wanted())
-                        .map_err(|e| format!("PSD 合并图解码失败：{e}"))?
-                };
-                return Ok(DecodedImage {
-                    rgba: Arc::new(rgba),
-                    meta: FileMeta {
-                        width: w,
-                        height: h,
-                        page_count: 1,
-                        channels: reader.channels,
-                        icc_present: reader.icc_profile.is_some(),
-                        ..FileMeta::default()
-                    },
-                    kind: FileKind::Psd,
-                    layers: Vec::new(),
-                    gif_frames: Vec::new(),
-                });
+            let edge = if max_edge == 0 { 8192 } else { max_edge.min(8000) };
+            let mut out = decode_psd_cancellable(path, Some(edge), is_wanted)?;
+            out.meta.width = out.rgba.width();
+            out.meta.height = out.rgba.height();
+            if max_edge > 0 && out.rgba.width().max(out.rgba.height()) > max_edge {
+                let scaled = resize_rgba_longest_exact(Arc::unwrap_or_clone(out.rgba), max_edge);
+                out.rgba = Arc::new(scaled);
             }
-            decode_psd_cancellable_with_limit(path, true, limit, || is_wanted())
+            Ok(out)
         }
         FileKind::Pdf | FileKind::AiPdf => {
             let _guard = lock_pdfium();
@@ -3273,7 +2838,7 @@ pub fn decode_uncapped(
             } else {
                 max_edge
             };
-            let mut out = render_pdf_document(&doc, page, target_px, kind)?;
+            let mut out = render_pdf_document_cancellable(&doc, page, target_px, kind, is_wanted)?;
             if max_edge > 0 && out.rgba.width().max(out.rgba.height()) > max_edge {
                 let scaled = resize_rgba_longest_exact(Arc::unwrap_or_clone(out.rgba), max_edge);
                 out.rgba = Arc::new(scaled);
@@ -3354,13 +2919,8 @@ pub fn decode_uncapped(
 pub fn decode_for_clipboard(
     path: &Path,
     page: usize,
-    layer: Option<usize>,
 ) -> Result<DecodedImage, String> {
-    let mut decoded = if let Some(li) = layer.filter(|_| detect_kind(path) == FileKind::Psd) {
-        decode_psd_single_layer_cancellable(path, li, || true)?
-    } else {
-        decode_uncapped(path, page, detect_kind(path), 0, &|| true)?
-    };
+    let mut decoded = decode_uncapped(path, page, detect_kind(path), 0, &|| true)?;
     let pixels = u64::from(decoded.rgba.width()).saturating_mul(u64::from(decoded.rgba.height()));
     if pixels > MAX_CLIPBOARD_PIXELS {
         let scaled = resize_rgba_longest_exact(Arc::unwrap_or_clone(decoded.rgba), MAX_CLIPBOARD_EDGE);
@@ -3384,14 +2944,14 @@ pub fn native_source_dimensions(path: &Path, page: usize, kind: FileKind) -> Opt
                 }
                 return Some((w, h));
             }
-            crate::region_decoder::RegionDecoder::open(path, 0, None, 1.0, None)
+            crate::region_decoder::RegionDecoder::open(path, 0, 1.0, None)
                 .ok()
                 .map(|dec| dec.logical_size())
         }
         FileKind::Psd => crate::psd_preview::dimensions(path),
         FileKind::Tiff => {
             let count = crate::tiff_pages::tiff_frame_count(path).max(1);
-            crate::region_decoder::RegionDecoder::open(path, page.min(count - 1), None, 1.0, None)
+            crate::region_decoder::RegionDecoder::open(path, page.min(count - 1), 1.0, None)
                 .ok()
                 .map(|dec| dec.logical_size())
         }
@@ -3418,154 +2978,3 @@ pub fn native_source_dimensions(path: &Path, page: usize, kind: FileKind) -> Opt
     }
 }
 
-pub fn decode_psd_layers_composite(
-    path: &Path,
-    layer_indices: &[usize],
-    is_wanted: &dyn Fn() -> bool,
-) -> Result<DecodedImage, String> {
-    decode_psd_layers_composite_bounded(path, layer_indices, None, is_wanted)
-}
-
-pub fn decode_psd_layers_composite_bounded(
-    path: &Path,
-    layer_indices: &[usize],
-    max_edge: Option<u32>,
-    is_wanted: &dyn Fn() -> bool,
-) -> Result<DecodedImage, String> {
-    if !is_wanted() {
-        return Err("已取消当前图片的解码".into());
-    }
-    if layer_indices.is_empty() {
-        return Err("请至少勾选一个图层进行叠加预览".into());
-    }
-    let file = read_psd(path)?;
-    let doc_w = u32::from(file.header.width);
-    let doc_h = u32::from(file.header.height);
-    let limit = max_edge.map(|edge| edge.max(1));
-    if limit.is_none() {
-        check_uncapped_pixels(doc_w, doc_h)?;
-    }
-
-    let (meta_base, layers) = crate::psd_rows::read_psd_meta_and_layers(path)
-        .unwrap_or_else(|_| (FileMeta::default(), Vec::new()));
-    let group_opa = group_opacity_factors(&layers);
-    let (canvas, painted) = crate::psd_compose::compose_selected_layers(
-        &file,
-        layer_indices,
-        limit,
-        &group_opa,
-        is_wanted,
-    )?;
-    if painted == 0 {
-        return Err("所选图层均没有可显示的像素内容".into());
-    }
-    if !is_wanted() {
-        return Err("已取消当前图片的解码".into());
-    }
-    drop(file);
-    let meta = FileMeta {
-        width: doc_w,
-        height: doc_h,
-        color_mode: format!("图层叠加（{} 层）", painted),
-        layer_count: layers.iter().filter(|l| !l.is_group).count(),
-        extra: "按勾选图层实时合成预览".into(),
-        ..meta_base
-    };
-    Ok(DecodedImage {
-        rgba: Arc::new(canvas),
-        meta,
-        kind: FileKind::Psd,
-        layers,
-        gif_frames: Vec::new(),
-    })
-}
-
-#[cfg(test)]
-mod psd_group_decode_tests {
-    use super::*;
-    use crate::psd_rows::psd_group_fixture;
-
-    fn assert_close(actual: u8, expected: u8) {
-        assert!(
-            actual.abs_diff(expected) <= 2,
-            "actual={actual} expected={expected}"
-        );
-    }
-
-    #[test]
-    fn both_layer_list_sources_agree_on_groups() {
-        let path = psd_group_fixture::write_group_psd("agree");
-        let (_, light) = crate::psd_rows::read_psd_meta_and_layers(&path).unwrap();
-        let full = decode_psd(&path, true).unwrap();
-        assert_eq!(full.meta.layer_count, 6);
-        assert_eq!(light.len(), full.layers.len());
-        assert_eq!(light.len(), 9);
-        for (a, b) in light.iter().zip(full.layers.iter()) {
-            assert_eq!(
-                (
-                    a.index,
-                    a.name.as_str(),
-                    a.depth,
-                    a.is_group,
-                    a.visible,
-                    a.opacity,
-                    a.collapsed_by_default
-                ),
-                (
-                    b.index,
-                    b.name.as_str(),
-                    b.depth,
-                    b.is_group,
-                    b.visible,
-                    b.opacity,
-                    b.collapsed_by_default
-                )
-            );
-        }
-        crate::psd_layer_cache::clear_cache();
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn group_single_preview_and_composite_respect_children_and_group_opacity() {
-        let path = psd_group_fixture::write_group_psd("preview");
-        // 单独预览 GroupA（index 10）
-        let ga = decode_psd_single_layer_cancellable(&path, 10, || true).unwrap();
-        let p_atop = ga.rgba.get_pixel(8, 24).0;
-        assert_eq!(p_atop[0], 255);
-        assert_eq!(p_atop[1], 0);
-        assert_eq!(p_atop[2], 0);
-        assert_close(p_atop[3], 200);
-
-        let p_b = ga.rgba.get_pixel(24, 8).0;
-        assert_eq!(p_b[2], 255);
-        assert_close(p_b[3], 100);
-
-        // A_hidden 自身隐藏，在组预览里不显示
-        assert_eq!(ga.rgba.get_pixel(40, 40).0[3], 0);
-        // TopLayer 不属于 GroupA，不出现在组预览里
-        assert_eq!(ga.rgba.get_pixel(4, 4).0[3], 0);
-
-        // 单独预览隐藏组 HiddenGroup（index 3）仍能看到它内部自身可见的子层
-        let hg = decode_psd_single_layer_cancellable(&path, 3, || true).unwrap();
-        let inside = hg.rgba.get_pixel(24, 24).0;
-        assert_eq!(inside[0], 255);
-        assert_eq!(inside[1], 255);
-        assert_close(inside[3], 255);
-
-        // 勾选 A_top 与 B_only 叠加：应用祖先组不透明度（200/255 与 200/255*128/255）
-        let comp = decode_psd_layers_composite(&path, &[9, 7], &|| true).unwrap();
-        assert_close(comp.rgba.get_pixel(8, 24).0[3], 200);
-        assert_close(comp.rgba.get_pixel(24, 8).0[3], 100);
-        assert_eq!(comp.meta.layer_count, 6);
-        assert_eq!(comp.layers.len(), 9);
-
-        let desc_a = psd_group_pixel_descendants(&comp.layers, 10);
-        assert_eq!(desc_a, vec![9, 7, 5]);
-        assert_eq!(psd_group_pixel_descendants(&comp.layers, 8), vec![7]);
-        assert!(psd_group_pixel_descendants(&comp.layers, 11).is_empty());
-
-        crate::psd_layer_cache::clear_cache();
-        let _ = std::fs::remove_file(&path);
-    }
-}

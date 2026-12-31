@@ -163,7 +163,6 @@ fn read_preview(reader: &mut (impl Read + Seek), file_size: u64) -> Option<Decod
             ..FileMeta::default()
         },
         kind: FileKind::Psd,
-        layers: Vec::new(),
         gif_frames: Vec::new(),
     })
 }
@@ -436,7 +435,6 @@ pub(crate) fn decode_composite(path: &Path, max_edge: Option<u32>) -> Result<Dec
         rgba: Arc::new(image),
         meta,
         kind: FileKind::Psd,
-        layers: Vec::new(),
         gif_frames: Vec::new(),
     })
 }

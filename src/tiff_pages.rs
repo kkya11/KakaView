@@ -149,7 +149,6 @@ fn decode_tiff_fallback(
             ..Default::default()
         },
         kind: FileKind::Tiff,
-        layers: Vec::new(),
         gif_frames: Vec::new(),
     })
 }
@@ -285,7 +284,6 @@ fn decode_tiff_frame_wic(
             ..Default::default()
         },
         kind: FileKind::Tiff,
-        layers: Vec::new(),
         gif_frames: Vec::new(),
     })
 }
@@ -420,7 +418,7 @@ mod tests {
             while Instant::now() < deadline {
                 state.tick_hi_res_rerender(&ctx);
                 state.drain_results(&ctx);
-                if state.engine.is_ready() && state.engine.is_key_active(path, page, None) {
+                if state.engine.is_ready() && state.engine.is_key_active(path, page) {
                     let view = state.view.as_ref().expect("已就绪的 TIFF 应采用底图");
                     assert_eq!(view.key.page, page);
                     assert_eq!(state.page, page);

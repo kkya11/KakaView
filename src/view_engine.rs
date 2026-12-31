@@ -31,7 +31,7 @@ const MAX_UPLOAD_BYTES_PER_FRAME: usize = 24 * 1024 * 1024;
 const RASTER_NATIVE_BUCKET: u32 = 1000;
 const RASTER_NATIVE_HYSTERESIS: f32 = 0.96;
 
-type SourceKey = (PathBuf, usize, Option<usize>);
+type SourceKey = (PathBuf, usize);
 type FileStamp = crate::worker::FileStamp;
 
 const ERR_CANCELLED: &str = "已取消";
@@ -65,6 +65,7 @@ struct EngineSource {
     page_count: usize,
     pdf_base_scale: f32,
     is_vector: bool,
+    preview_only: bool,
     fit_tex: Option<TextureHandle>,
     fit_scale: f32,
     tiles: HashMap<TileKey, TileCacheEntry>,
@@ -75,7 +76,6 @@ struct EngineSource {
     failures: HashMap<TileKey, u8>,
     retry_after: HashMap<TileKey, Instant>,
     store: Option<Arc<PixelStore>>,
-    has_alpha: bool,
     file_stamp: Option<FileStamp>,
     last_stamp_check: Instant,
 }
@@ -89,6 +89,7 @@ pub enum EngineEvent {
         logical_size: (u32, u32),
         page_count: usize,
         is_vector: bool,
+        preview_only: bool,
         pdf_base_scale: f32,
     },
     BaseFailed {
@@ -419,15 +420,16 @@ impl TileScheduler {
     }
 }
 
-static SHARED_PDF_DEC: std::sync::OnceLock<Mutex<Option<(PathBuf, u32, usize, RegionDecoder)>>> =
-    std::sync::OnceLock::new();
+type SharedPdfEntry = (PathBuf, u32, usize, Option<FileStamp>, u64, RegionDecoder);
 
-fn shared_pdf_dec() -> &'static Mutex<Option<(PathBuf, u32, usize, RegionDecoder)>> {
+static SHARED_PDF_DEC: std::sync::OnceLock<Mutex<Option<SharedPdfEntry>>> = std::sync::OnceLock::new();
+
+fn shared_pdf_dec() -> &'static Mutex<Option<SharedPdfEntry>> {
     SHARED_PDF_DEC.get_or_init(|| Mutex::new(None))
 }
 
 thread_local! {
-    static REGION_CACHE: std::cell::RefCell<HashMap<(PathBuf, usize, Option<usize>, u32), (RegionDecoder, u64)>> =
+    static REGION_CACHE: std::cell::RefCell<HashMap<(PathBuf, usize, u32), (RegionDecoder, u64)>> =
         std::cell::RefCell::new(HashMap::new());
     static PSD_CACHE: std::cell::RefCell<HashMap<(PathBuf, i128, u64), (PsdRowReader, u64)>> =
         std::cell::RefCell::new(HashMap::new());
@@ -444,10 +446,19 @@ fn next_request_tick() -> u64 {
 }
 
 pub(crate) fn release_shared_pdf_decoder() {
-    let _pg = crate::decode::lock_pdfium();
-    if let Ok(mut slot) = shared_pdf_dec().lock() {
+    let Some(_pg) = crate::decode::lock_pdfium_try() else {
+        return;
+    };
+    if let Ok(mut slot) = shared_pdf_dec().try_lock() {
         *slot = None;
     }
+}
+
+/// 后台线程专用：可靠等待 PDFium 锁与共享解码器槽锁，确保释放旧密码/旧文件打开的共享 PDF 实例。
+pub(crate) fn release_shared_pdf_decoder_blocking() {
+    let _pg = crate::decode::lock_pdfium();
+    let mut slot = shared_pdf_dec().lock().unwrap_or_else(|e| e.into_inner());
+    *slot = None;
 }
 
 fn worker_purge_signal() -> &'static (Mutex<(u64, Vec<PathBuf>)>, std::sync::Condvar) {
@@ -457,13 +468,8 @@ fn worker_purge_signal() -> &'static (Mutex<(u64, Vec<PathBuf>)>, std::sync::Con
 }
 
 fn purge_thread_local_caches_for_path(path: &Path) {
-    REGION_CACHE.with(|cell| cell.borrow_mut().retain(|(p, _, _, _), _| p != path));
+    REGION_CACHE.with(|cell| cell.borrow_mut().retain(|(p, _, _), _| p != path));
     PSD_CACHE.with(|cell| cell.borrow_mut().retain(|(p, _, _), _| p != path));
-    if let Ok(mut slot) = psd_full_cache().lock() {
-        if slot.as_ref().is_some_and(|((p, _, _), _)| p == path) {
-            *slot = None;
-        }
-    }
 }
 
 fn apply_worker_purge_updates() {
@@ -494,12 +500,6 @@ fn release_worker_caches_for_path(path: &Path) {
     }
     worker_purge_signal().1.notify_all();
     purge_thread_local_caches_for_path(path);
-    PSD_CACHE.with(|cell| cell.borrow_mut().retain(|(p, _, _), _| p != path));
-    if let Ok(mut slot) = psd_full_cache().lock() {
-        if slot.as_ref().is_some_and(|((p, _, _), _)| p == path) {
-            *slot = None;
-        }
-    }
 }
 
 fn with_shared_pdf_decoder<T>(
@@ -513,13 +513,19 @@ fn with_shared_pdf_decoder<T>(
         return Err(ERR_CANCELLED.into());
     }
     let bs_key = (pdf_base_scale * 100_000.0).round().max(1.0) as u32;
-    let _pg = crate::decode::lock_pdfium();
+    let Some(_pg) = crate::decode::lock_pdfium_cancellable(&is_cancelled) else {
+        return Err(ERR_CANCELLED.into());
+    };
     if is_cancelled() {
         return Err(ERR_CANCELLED.into());
     }
+    let stamp = file_stamp(path);
+    let pw_epoch = decode::pdf_password_epoch();
     let mut slot = shared_pdf_dec().lock().unwrap_or_else(|e| e.into_inner());
     let need_open = match slot.as_ref() {
-        Some((p, bs, _, _)) => p != path || *bs != bs_key,
+        Some((p, bs, _, file_st, pw_ep, _)) => {
+            p != path || *bs != bs_key || *file_st != stamp || *pw_ep != pw_epoch
+        }
         None => true,
     };
     if need_open {
@@ -528,25 +534,28 @@ fn with_shared_pdf_decoder<T>(
         if is_cancelled() {
             return Err(ERR_CANCELLED.into());
         }
-        let dec = RegionDecoder::open(path, page, None, pdf_base_scale, pw.as_deref())?;
-        *slot = Some((path.to_path_buf(), bs_key, page, dec));
-    } else if let Some((_, _, cur_pg, dec)) = slot.as_mut() {
-        if *cur_pg != page {
-            dec.switch_page(page)?;
-            *cur_pg = page;
+        let dec = RegionDecoder::open(path, page, pdf_base_scale, pw.as_deref())?;
+        *slot = Some((path.to_path_buf(), bs_key, page, stamp, pw_epoch, dec));
+    } else if let Some((_, _, cur_pg, _, _, dec)) = slot.as_mut()
+        && *cur_pg != page
+    {
+        if let Err(e) = dec.switch_page(page) {
+            // 切换页失败（例如文件被外部覆盖导致页数变化）时淘汰缓存，下次重新打开而不是永久卡死在旧 decoder 上。
+            *slot = None;
+            return Err(e);
         }
+        *cur_pg = page;
     }
     if is_cancelled() {
         return Err(ERR_CANCELLED.into());
     }
     let entry = slot.as_mut().ok_or("PDF 解码器未初始化")?;
-    f(&mut entry.3)
+    f(&mut entry.5)
 }
 
 fn with_region_decoder<T>(
     path: &Path,
     page: usize,
-    layer: Option<usize>,
     pdf_base_scale: f32,
     cancel: &dyn Fn() -> bool,
     f: impl FnOnce(&mut RegionDecoder) -> Result<T, String>,
@@ -561,7 +570,7 @@ fn with_region_decoder<T>(
 
     apply_worker_purge_updates();
     let bs_key = (pdf_base_scale * 100_000.0).round().max(1.0) as u32;
-    let ckey = (path.to_path_buf(), page, layer, bs_key);
+    let ckey = (path.to_path_buf(), page, bs_key);
     let tick = next_request_tick();
     REGION_CACHE.with(|cell| {
         let mut map = cell.borrow_mut();
@@ -578,7 +587,7 @@ fn with_region_decoder<T>(
                 }
             }
             let pw = decode::get_pdf_password(path);
-            let dec = RegionDecoder::open(path, page, layer, pdf_base_scale, pw.as_deref())?;
+            let dec = RegionDecoder::open(path, page, pdf_base_scale, pw.as_deref())?;
             map.insert(ckey.clone(), (dec, tick));
         }
         let entry = map.get_mut(&ckey).ok_or("区域解码器缓存异常")?;
@@ -634,13 +643,6 @@ fn with_psd_reader<T>(
 fn file_stamp(path: &Path) -> Option<FileStamp> {
     crate::worker::file_stamp(path)
 }
-
-fn is_png_path(path: &Path) -> bool {
-    path.extension()
-        .and_then(|s| s.to_str())
-        .is_some_and(|s| s.eq_ignore_ascii_case("png"))
-}
-
 fn decode_tile_job(
     job: &TileJob,
     cancel: &dyn Fn() -> bool,
@@ -648,15 +650,14 @@ fn decode_tile_job(
     let [px, py, pw, ph] = job.padded_logical_rect;
     let path = &job.key.0;
     let page = job.key.1;
-    let layer = job.key.2;
 
     if cancel() {
         return Err(ERR_CANCELLED.into());
     }
 
     if job.is_vector {
-        return with_region_decoder(path, page, layer, job.pdf_base_scale, cancel, |dec| {
-            let (mut img, lr) = dec.decode_region_exact(job.exact_logical_rect, job.scale)?;
+        return with_region_decoder(path, page, job.pdf_base_scale, cancel, |dec| {
+            let (mut img, lr) = dec.decode_region_exact_cancellable(job.exact_logical_rect, job.scale, cancel)?;
             if cancel() {
                 return Err(ERR_CANCELLED.into());
             }
@@ -674,7 +675,7 @@ fn decode_tile_job(
         });
     }
 
-    let paged_ref = job.paged.clone().or_else(|| pixel_store::lookup(path, page, layer));
+    let paged_ref = job.paged.clone().or_else(|| pixel_store::lookup(path, page));
     if let Some(store) = paged_ref.as_ref() {
         let mut raw = vec![0u8; (pw as usize) * (ph as usize) * 4];
         let res = store.wait_read_region(
@@ -698,39 +699,17 @@ fn decode_tile_job(
         }
     }
 
-    if layer.is_none() && job.kind == FileKind::Psd {
+    if job.kind == FileKind::Psd {
         let stamp = file_stamp(path).unwrap_or((0, 0));
-        let psd_res = with_psd_reader(path, stamp, |reader| {
+        return with_psd_reader(path, stamp, |reader| {
             if !reader.has_real_merged_data() {
                 return Err("PSD 未保存兼容性合成图".into());
             }
             decode_psd_rows_region(reader, [px, py, pw, ph], job.scale, cancel)
         });
-        match psd_res {
-            Ok(out) => return Ok(out),
-            Err(e) if is_cancelled_err(&e) || cancel() => return Err(ERR_CANCELLED.into()),
-            Err(_) => {
-                return decode_psd_full_cache_region(path, [px, py, pw, ph], job.scale, cancel)
-                    .or_else(|fallback_err| {
-                        if is_cancelled_err(&fallback_err) || cancel() {
-                            return Err(ERR_CANCELLED.into());
-                        }
-                        with_region_decoder(path, page, layer, job.pdf_base_scale, cancel, |dec| {
-                            let mut img = dec.decode_region_cancellable([px, py, pw, ph], job.scale, cancel)?;
-                            if cancel() {
-                                return Err(ERR_CANCELLED.into());
-                            }
-                            apply_icc_if_needed(&mut img, dec.icc_profile.as_deref(), dec.cmyk_handled_by_wic);
-                            let density = img.width() as f32 / pw.max(1) as f32;
-                            Ok((img, [px as f32, py as f32, pw as f32, ph as f32], density))
-                        })
-                        .map_err(|e2| format!("{fallback_err}；区域解码也失败：{e2}"))
-                    });
-            }
-        }
     }
 
-    with_region_decoder(path, page, layer, job.pdf_base_scale, cancel, |dec| {
+    with_region_decoder(path, page, job.pdf_base_scale, cancel, |dec| {
         let res = dec.decode_region_cancellable([px, py, pw, ph], job.scale, cancel);
         let mut img = res?;
         if cancel() {
@@ -746,114 +725,6 @@ fn decode_tile_job(
     })
 }
 
-fn psd_icc_for_path(path: &Path) -> Option<Vec<u8>> {
-    if let Ok(reader) = PsdRowReader::open(path) {
-        if reader.color_mode == 3 || reader.color_mode == 9 {
-            return reader.icc_profile;
-        }
-    }
-    None
-}
-
-fn psd_full_cache() -> &'static Mutex<Option<((PathBuf, i128, u64), Arc<image::RgbaImage>)>> {
-    static C: std::sync::OnceLock<Mutex<Option<((PathBuf, i128, u64), Arc<image::RgbaImage>)>>> =
-        std::sync::OnceLock::new();
-    C.get_or_init(|| Mutex::new(None))
-}
-
-fn decode_psd_composite_full(
-    path: &Path,
-    stamp: FileStamp,
-    slot: &mut Option<((PathBuf, i128, u64), Arc<image::RgbaImage>)>,
-    cancel: &dyn Fn() -> bool,
-) -> Result<Arc<image::RgbaImage>, String> {
-    let (doc_w, doc_h) = crate::psd_preview::dimensions(path).unwrap_or((0, 0));
-    if doc_w == 0 || doc_h == 0 {
-        return Err("无法读取 PSD 文档尺寸".into());
-    }
-    if u64::from(doc_w) * u64::from(doc_h) * 4 > 512 * 1024 * 1024 {
-        return Err("PSD 合并图过大，无法缓存为瓦片后备".into());
-    }
-    let has_real = PsdRowReader::open(path)
-        .map(|r| r.has_real_merged_data())
-        .unwrap_or(true);
-    let mut img = if has_real {
-        match crate::psd_preview::decode_composite(path, None) {
-            Ok(d) if !is_blank_psd_image(&d.rgba) => Arc::unwrap_or_clone(d.rgba),
-            _ => {
-                decode::decode_psd_cancellable_with_limit(path, false, None, || !cancel())
-                    .map(|d| Arc::unwrap_or_clone(d.rgba))?
-            }
-        }
-    } else {
-        match crate::psd_preview::decode_composite(path, None) {
-            Ok(d) if !is_blank_psd_image(&d.rgba) => Arc::unwrap_or_clone(d.rgba),
-            _ => {
-                decode::decode_psd_cancellable_with_limit(path, true, None, || !cancel())
-                    .map(|d| Arc::unwrap_or_clone(d.rgba))?
-            }
-        }
-    };
-    if cancel() {
-        return Err(ERR_CANCELLED.to_string());
-    }
-    if img.width() != doc_w || img.height() != doc_h {
-        return Err(format!(
-            "PSD 合并图尺寸与文档不符（合并图 {}×{}，文档 {}×{}）",
-            img.width(),
-            img.height(),
-            doc_w,
-            doc_h
-        ));
-    }
-    apply_psd_icc(path, &mut img);
-    let arc = Arc::new(img);
-    *slot = Some(((path.to_path_buf(), stamp.0, stamp.1), Arc::clone(&arc)));
-    Ok(arc)
-}
-
-fn decode_psd_full_cache_region(
-    path: &Path,
-    rect: [u32; 4],
-    scale: f32,
-    cancel: &dyn Fn() -> bool,
-) -> Result<(image::RgbaImage, [f32; 4], f32), String> {
-    let [lx, ly, lw, lh] = rect;
-    let stamp = file_stamp(path).unwrap_or((0, 0));
-    if let Some((w, h)) = crate::psd_preview::dimensions(path) {
-        if u64::from(w) * u64::from(h) * 4 > 512 * 1024 * 1024 {
-            return Err("PSD 合并图超过 512MB 后备上限".into());
-        }
-    }
-    let full = {
-        let mut slot = psd_full_cache()
-            .lock()
-            .map_err(|_| "PSD 合并图缓存锁异常")?;
-        if let Some(((p, m, l), img)) = slot.as_ref() {
-            if p == path && *m == stamp.0 && *l == stamp.1 {
-                Ok(Arc::clone(img))
-            } else {
-                decode_psd_composite_full(path, stamp, &mut slot, cancel)
-            }
-        } else {
-            decode_psd_composite_full(path, stamp, &mut slot, cancel)
-        }
-    }?;
-
-    if u64::from(lx) + u64::from(lw) > u64::from(full.width())
-        || u64::from(ly) + u64::from(lh) > u64::from(full.height())
-    {
-        return Err(format!("PSD 区域 [{lx},{ly},{lw},{lh}] 超出合并图尺寸"));
-    }
-    let cropped = image::imageops::crop_imm(full.as_ref(), lx, ly, lw, lh).to_image();
-    let mut cropped = cropped;
-    if let Some(icc) = psd_icc_for_path(path) {
-        apply_icc_if_needed(&mut cropped, Some(&icc), false);
-    }
-    let out = resize_if_needed(cropped, scale, 1.0);
-    Ok((out, [lx as f32, ly as f32, lw as f32, lh as f32], scale))
-}
-
 fn decode_psd_rows_region(
     reader: &mut PsdRowReader,
     rect: [u32; 4],
@@ -862,18 +733,7 @@ fn decode_psd_rows_region(
 ) -> Result<(image::RgbaImage, [f32; 4], f32), String> {
     let [lx, ly, lw, lh] = rect;
     let img = if reader.color_mode == 4 {
-        let cmyk = reader.decode_region_cmyk_cancellable(lx, ly, lw, lh, cancel)?;
-        let n = (lw as usize) * (lh as usize);
-        let mut raw = vec![0u8; n * 4];
-        color_mgmt::psd_stored_cmyk_to_rgba(&cmyk, &mut raw, n, reader.icc_profile.as_deref())?;
-        if let Some(alpha) = reader.decode_region_alpha(lx, ly, lw, lh)? {
-            if alpha.len() == n {
-                for (px, a) in raw.chunks_exact_mut(4).zip(alpha) {
-                    px[3] = a;
-                }
-            }
-        }
-        image::RgbaImage::from_raw(lw, lh, raw).ok_or("CMYK 输出尺寸错误")?
+        reader.decode_region_cmyk_rgba_cancellable(lx, ly, lw, lh, cancel)?
     } else {
         let mut rgba = reader.decode_region_rgba_cancellable(lx, ly, lw, lh, cancel)?;
         if reader.color_mode == 3 || reader.color_mode == 9 {
@@ -982,7 +842,7 @@ fn tile_worker(queue: &(Mutex<SchedState>, Condvar), tx: &mpsc::Sender<TileResul
         if job.generation != last_seen_gen {
             last_seen_gen = job.generation;
             REGION_CACHE.with(|cell| {
-                cell.borrow_mut().retain(|(p, _, _, _), _| p == &job.key.0);
+                cell.borrow_mut().retain(|(p, _, _), _| p == &job.key.0);
             });
             PSD_CACHE.with(|cell| {
                 cell.borrow_mut().retain(|(p, _, _), _| p == &job.key.0);
@@ -1065,6 +925,15 @@ fn logical_size_of(path: &Path, kind: FileKind, pdf_base_scale: f32, page: usize
                 (ph * pdf_base_scale).round().max(1.0) as u32,
             );
         }
+        // PDFium 锁正被后台渲染占用：不返回伪造的 1920x1080，用上一张已知缓存或 1x1 占位，
+        // 底图渲染完成（BaseReady）会立即用真实尺寸覆盖。
+        if let Some((pw, ph)) = cached_pdf_page_pts_any_stamp(path, page) {
+            return (
+                (pw * pdf_base_scale).round().max(1.0) as u32,
+                (ph * pdf_base_scale).round().max(1.0) as u32,
+            );
+        }
+        return (1, 1);
     }
     if let Ok(r) = image::ImageReader::open(path).and_then(|r| r.with_guessed_format()) {
         if let Ok(d) = r.into_dimensions() {
@@ -1099,10 +968,24 @@ pub fn pdf_page_pts(path: &Path) -> Option<(f32, f32)> {
 }
 
 pub fn pdf_page_pts_for_page(path: &Path, page: usize) -> Option<(f32, f32)> {
-    pdf_page_info(path, page).map(|(w, h, _)| (w, h))
+    pdf_page_info(path, page, false, &|| false).map(|(w, h, _)| (w, h))
 }
 
-fn pdf_page_info(path: &Path, page: usize) -> Option<(f32, f32, usize)> {
+/// 在后台线程使用：锁忙时按 `is_cancelled` 可取消地短暂等待 PDFium 锁，拿到真实页尺寸而不是回退伪尺寸。
+pub fn pdf_page_pts_cancellable(
+    path: &Path,
+    page: usize,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Option<(f32, f32)> {
+    pdf_page_info(path, page, true, is_cancelled).map(|(w, h, _)| (w, h))
+}
+
+fn cached_pdf_page_pts_any_stamp(path: &Path, page: usize) -> Option<(f32, f32)> {
+    let cache = pdf_page_info_cache().lock().ok()?;
+    cache.get(&(path.to_path_buf(), page)).map(|v| (v.value.0, v.value.1))
+}
+
+fn pdf_page_info(path: &Path, page: usize, wait_lock: bool, is_cancelled: &dyn Fn() -> bool) -> Option<(f32, f32, usize)> {
     let stamp = file_stamp(path);
     if let Ok(cache) = pdf_page_info_cache().lock() {
         if let Some(v) = cache.get(&(path.to_path_buf(), page)) {
@@ -1112,7 +995,14 @@ fn pdf_page_info(path: &Path, page: usize) -> Option<(f32, f32, usize)> {
         }
     }
     let res = (|| -> Option<(f32, f32, usize)> {
-        let _guard = crate::decode::lock_pdfium();
+        let _guard = if wait_lock {
+            crate::decode::lock_pdfium_cancellable(is_cancelled)?
+        } else {
+            crate::decode::lock_pdfium_try()?
+        };
+        if is_cancelled() {
+            return None;
+        }
         let pdfium = crate::decode::pdfium_instance().ok()?;
         let pw_holder = decode::get_pdf_password(path);
         let doc = pdfium.load_pdf_from_file(path, pw_holder.as_deref()).ok()?;
@@ -1122,8 +1012,10 @@ fn pdf_page_info(path: &Path, page: usize) -> Option<(f32, f32, usize)> {
     })();
     if let Some(v) = res {
         if let Ok(mut cache) = pdf_page_info_cache().lock() {
-            if cache.len() > 64 {
-                cache.clear();
+            if cache.len() >= 128 && !cache.contains_key(&(path.to_path_buf(), page)) {
+                if let Some(oldest) = cache.keys().next().cloned() {
+                    cache.remove(&oldest);
+                }
             }
             cache.insert(
                 (path.to_path_buf(), page),
@@ -1179,7 +1071,6 @@ pub struct ViewEngine {
 struct BaseJob {
     path: PathBuf,
     page: usize,
-    layer: Option<usize>,
     kind: FileKind,
     pdf_base_scale: f32,
     key: SourceKey,
@@ -1208,7 +1099,6 @@ fn base_job_sender() -> &'static mpsc::Sender<BaseJob> {
                         build_background_base(
                             &job.path,
                             job.page,
-                            job.layer,
                             job.kind,
                             job.pdf_base_scale,
                             &cancelled,
@@ -1220,7 +1110,7 @@ fn base_job_sender() -> &'static mpsc::Sender<BaseJob> {
                         continue;
                     }
                     match built {
-                        Ok((img, _fit_scale_ignored, pc, lw, lh, is_vector, bs)) => {
+                        Ok((img, _fit_scale_ignored, pc, lw, lh, is_vector, bs, preview_only)) => {
                             let fit_scale = if img.width() == lw && img.height() == lh {
                                 1.0
                             } else {
@@ -1235,6 +1125,7 @@ fn base_job_sender() -> &'static mpsc::Sender<BaseJob> {
                                 logical_size: (lw, lh),
                                 page_count: pc,
                                 is_vector,
+                                preview_only,
                                 pdf_base_scale: bs,
                             });
                             job.ctx.request_repaint();
@@ -1286,11 +1177,10 @@ impl ViewEngine {
         ctx: &egui::Context,
         path: &Path,
         page: usize,
-        layer: Option<usize>,
         kind: FileKind,
         initial_fit: Option<(image::RgbaImage, f32)>,
     ) {
-        let key = (path.to_path_buf(), page, layer);
+        let key = (path.to_path_buf(), page);
         if self.current.as_ref().is_some_and(|s| {
             s.key == key
                 && initial_fit.is_none()
@@ -1315,14 +1205,7 @@ impl ViewEngine {
         } else {
             1.0
         };
-        let _orientation = if layer.is_none() && !is_vector {
-            crate::exif_meta::exif_orientation(path)
-        } else {
-            1
-        };
         let (lw, lh) = logical_size_of(path, kind, pdf_base_scale, page);
-
-        let has_alpha = detect_has_alpha(path, kind, layer);
 
         let mut src = EngineSource {
             key: key.clone(),
@@ -1332,6 +1215,7 @@ impl ViewEngine {
             page_count: 0,
             pdf_base_scale,
             is_vector,
+            preview_only: false,
             fit_tex: None,
             fit_scale: 0.2,
             tiles: HashMap::new(),
@@ -1342,7 +1226,6 @@ impl ViewEngine {
             failures: HashMap::new(),
             retry_after: HashMap::new(),
             store: None,
-            has_alpha,
             file_stamp: file_stamp(path),
             last_stamp_check: Instant::now(),
         };
@@ -1360,16 +1243,16 @@ impl ViewEngine {
             src.fit_tex = Some(load_color_tex(ctx, "eng-fit-init", ci, FIT_TEX_OPTS));
             src.fit_scale = fs.max(1e-4);
         }
-        if lw >= 1 && lh >= 1 && pixel_store::supports_pixel_store(kind, path, layer) {
+        if lw >= 1 && lh >= 1 && pixel_store::supports_pixel_store(kind, path) {
             let ctx_bg = ctx.clone();
-            src.store = pixel_store::get_or_start(path, page, layer, kind, lw, lh, Arc::new(move || {
+            src.store = pixel_store::get_or_start(path, page, kind, lw, lh, Arc::new(move || {
                 crate::window_shell::wake_repaint();
                 ctx_bg.request_repaint();
             }));
         }
         self.current = Some(src);
 
-        self.spawn_base_loader(ctx, path, page, layer, kind, pdf_base_scale, key, gen_id);
+        self.spawn_base_loader(ctx, path, page, kind, pdf_base_scale, key, gen_id);
     }
 
     fn spawn_base_loader(
@@ -1377,7 +1260,6 @@ impl ViewEngine {
         ctx: &egui::Context,
         path: &Path,
         page: usize,
-        layer: Option<usize>,
         kind: FileKind,
         pdf_base_scale: f32,
         key: SourceKey,
@@ -1386,7 +1268,6 @@ impl ViewEngine {
         let _ = base_job_sender().send(BaseJob {
             path: path.to_path_buf(),
             page,
-            layer,
             kind,
             pdf_base_scale,
             key,
@@ -1479,11 +1360,6 @@ impl ViewEngine {
         }
         false
     }
-
-    pub fn source_has_alpha(&self) -> bool {
-        self.current.as_ref().is_some_and(|s| s.has_alpha)
-    }
-
     pub fn logical_size(&self) -> Option<(u32, u32)> {
         self.current
             .as_ref()
@@ -1497,18 +1373,18 @@ impl ViewEngine {
             .filter(|&p| p > 0)
     }
 
-    pub fn is_key_active(&self, path: &Path, page: usize, layer: Option<usize>) -> bool {
+    pub fn is_key_active(&self, path: &Path, page: usize) -> bool {
         self.current
             .as_ref()
-            .is_some_and(|s| s.key.0 == path && s.key.1 == page && s.key.2 == layer)
-    }
-
-    pub fn is_active_for(&self, path: &Path, page: usize, layer: Option<usize>) -> bool {
-        self.is_key_active(path, page, layer)
+            .is_some_and(|s| s.key.0 == path && s.key.1 == page)
     }
 
     pub fn is_key_active_for_current(&self) -> bool {
         self.current.is_some()
+    }
+
+    pub fn current_key(&self) -> Option<(&Path, usize)> {
+        self.current.as_ref().map(|s| (s.key.0.as_path(), s.key.1))
     }
 
     pub fn fit_texture(&self) -> Option<TextureHandle> {
@@ -1543,6 +1419,7 @@ impl ViewEngine {
                         logical_size,
                         page_count,
                         is_vector,
+                        preview_only,
                         pdf_base_scale,
                     } => {
                         if generation != self.generation {
@@ -1558,6 +1435,7 @@ impl ViewEngine {
                             src.logical_height = logical_size.1.max(1);
                             src.page_count = page_count;
                             src.is_vector = is_vector;
+                            src.preview_only = preview_only;
                             src.pdf_base_scale = pdf_base_scale;
                             let orig_w = color_image.size[0];
                             let ci = fit_color_image_to_max_side(ctx, color_image);
@@ -1671,8 +1549,8 @@ impl ViewEngine {
                     || live.contains(k)
             });
 
-            if src.store.is_none() && pixel_store::supports_pixel_store(src.kind, &src.key.0, src.key.2) {
-                src.store = pixel_store::lookup(&src.key.0, src.key.1, src.key.2);
+            if src.store.is_none() && pixel_store::supports_pixel_store(src.kind, &src.key.0) {
+                src.store = pixel_store::lookup(&src.key.0, src.key.1);
             }
 
             if src.last_stamp_check.elapsed() >= Duration::from_millis(500) {
@@ -1685,7 +1563,7 @@ impl ViewEngine {
                     release_worker_caches_for_path(&k.0);
                     pixel_store::release_path(&k.0);
                     self.current = None;
-                    self.open(ctx, &k.0, k.1, k.2, kind, None);
+                    self.open(ctx, &k.0, k.1, kind, None);
                     return true;
                 }
             }
@@ -1965,7 +1843,9 @@ impl ViewEngine {
             ]
         };
 
-        let (bucket, tile_scale, skip_tiles) = if src.is_vector {
+        let (bucket, tile_scale, skip_tiles) = if src.preview_only {
+            (0, 1.0, true)
+        } else if src.is_vector {
             let (b, t) = vector_tile_plan(scale_phys_raw);
             (b, t, false)
         } else {
@@ -2336,102 +2216,6 @@ fn insert_tile_entry(
     src.retry_after.remove(&key);
     src.lru.push_back(key);
 }
-
-fn detect_has_alpha(path: &Path, kind: FileKind, layer: Option<usize>) -> bool {
-    if layer.is_some() {
-        return true;
-    }
-    if kind == FileKind::Psd {
-        if let Ok(mut f) = std::fs::File::open(path) {
-            use std::io::Read;
-            let mut hdr = [0u8; 26];
-            if f.read_exact(&mut hdr).is_ok() {
-                let channels = u16::from_be_bytes([hdr[12], hdr[13]]);
-                let mode = u16::from_be_bytes([hdr[24], hdr[25]]);
-                let base_ch = match mode {
-                    0 | 1 | 8 => 1,
-                    2 | 4 => 4,
-                    3 | 7 | 9 => 3,
-                    _ => 3,
-                };
-                return channels > base_ch;
-            }
-        }
-        return false;
-    }
-    if is_png_path(path) {
-        return png_file_has_alpha(path);
-    }
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if ext == "webp" {
-        use std::io::Read;
-        if let Ok(mut f) = std::fs::File::open(path) {
-            let mut hdr = [0u8; 21];
-            if f.read_exact(&mut hdr).is_ok() && &hdr[12..16] == b"VP8X" {
-                return hdr[20] & 0x10 != 0;
-            }
-        }
-    }
-    image::ImageReader::open(path)
-        .ok()
-        .and_then(|r| r.with_guessed_format().ok())
-        .and_then(|r| r.into_decoder().ok())
-        .map(|d| {
-            matches!(
-                d.original_color_type(),
-                image::ExtendedColorType::Rgba8
-                    | image::ExtendedColorType::Rgba16
-                    | image::ExtendedColorType::Rgba32F
-                    | image::ExtendedColorType::La8
-                    | image::ExtendedColorType::La16
-            )
-        })
-        .unwrap_or(false)
-}
-
-fn png_file_has_alpha(path: &Path) -> bool {
-    use std::io::{Read, Seek, SeekFrom};
-    let Ok(mut f) = std::fs::File::open(path) else {
-        return false;
-    };
-    let mut sig = [0u8; 8];
-    if f.read_exact(&mut sig).is_err() || &sig != b"\x89PNG\r\n\x1a\n" {
-        return false;
-    }
-    loop {
-        let mut hdr = [0u8; 8];
-        if f.read_exact(&mut hdr).is_err() {
-            return false;
-        }
-        let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
-        let ty = &hdr[4..8];
-        if ty == b"IHDR" {
-            let mut data = [0u8; 13];
-            if len >= 13 && f.read_exact(&mut data).is_ok() {
-                let ct = data[9];
-                if ct == 4 || ct == 6 {
-                    return true;
-                }
-                let _ = f.seek(SeekFrom::Current(len as i64 - 13 + 4));
-            } else {
-                return false;
-            }
-        } else if ty == b"tRNS" {
-            return true;
-        } else if ty == b"IDAT" || ty == b"IEND" {
-            return false;
-        } else {
-            if f.seek(SeekFrom::Current(len as i64 + 4)).is_err() {
-                return false;
-            }
-        }
-    }
-}
-
 fn make_tile_job(
     src: &EngineSource,
     key: TileKey,
@@ -2667,44 +2451,6 @@ fn load_color_tex(
     ctx.load_texture(format!("{prefix}-{n}"), ci, opts)
 }
 
-fn decode_pdf_fit_interruptible(
-    dec: &mut RegionDecoder,
-    max_edge: u32,
-    is_cancelled: &dyn Fn() -> bool,
-) -> Result<(image::RgbaImage, f32), String> {
-    if is_cancelled() {
-        return Err(ERR_CANCELLED.into());
-    }
-    dec.decode_fit(max_edge)
-}
-
-fn is_blank_psd_image(img: &image::RgbaImage) -> bool {
-    let (w, h) = img.dimensions();
-    if w == 0 || h == 0 {
-        return true;
-    }
-    let mut transparent = 0usize;
-    let mut total = 0usize;
-    let steps = 32u32;
-    let reference = *img.get_pixel(0, 0);
-    let mut all_same = true;
-    for gy in 0..steps {
-        let y = ((gy as u64 * u64::from(h)) / u64::from(steps)).min(u64::from(h - 1)) as u32;
-        for gx in 0..steps {
-            let x = ((gx as u64 * u64::from(w)) / u64::from(steps)).min(u64::from(w - 1)) as u32;
-            let p = *img.get_pixel(x, y);
-            if p[3] == 0 {
-                transparent += 1;
-            }
-            if p != reference {
-                all_same = false;
-            }
-            total += 1;
-        }
-    }
-    all_same || transparent * 100 >= total * 99
-}
-
 fn apply_psd_icc(path: &Path, img: &mut image::RgbaImage) {
     let icc = PsdRowReader::open(path)
         .ok()
@@ -2720,72 +2466,72 @@ fn apply_psd_icc(path: &Path, img: &mut image::RgbaImage) {
     }
 }
 
-fn psd_fit_via_composite(
-    path: &Path,
-    is_cancelled: &dyn Fn() -> bool,
-) -> Result<(image::RgbaImage, f32, usize, u32, u32, bool, f32), String> {
-    let mut img = match crate::psd_preview::decode_composite(path, Some(FIT_EDGE)) {
-        Ok(d) if !is_blank_psd_image(&d.rgba) => (*d.rgba).clone(),
-        _ => {
-            decode::decode_psd_cancellable_with_limit(path, true, Some(FIT_EDGE), || {
-                !is_cancelled()
-            })
-            .map(|d| (*d.rgba).clone())?
-        }
-    };
+fn psd_embedded_base(path: &Path, is_cancelled: &dyn Fn() -> bool) -> Result<(image::RgbaImage, f32, usize, u32, u32, bool, f32, bool), String> {
     if is_cancelled() {
         return Err(ERR_CANCELLED.into());
     }
-    let (lw, lh) = crate::psd_preview::dimensions(path).unwrap_or((img.width().max(1), img.height().max(1)));
+    if let Some(d) = crate::psd_preview::embedded_preview(path) {
+        let mut img = Arc::unwrap_or_clone(d.rgba);
+        apply_psd_icc(path, &mut img);
+        let (lw, lh) = crate::psd_preview::dimensions(path).unwrap_or((img.width(), img.height()));
+        let lw = lw.max(1);
+        let lh = lh.max(1);
+        let fs = (img.width() as f32 / lw as f32).min(1.0);
+        return Ok((img, fs, 1, lw, lh, false, 1.0, true));
+    }
+    let d = crate::psd_preview::decode_composite(path, Some(FIT_EDGE))
+        .map_err(|_| "PSD 无可用预览（未保存合并图）".to_string())?;
+    if is_cancelled() {
+        return Err(ERR_CANCELLED.into());
+    }
+    let mut img = Arc::unwrap_or_clone(d.rgba);
     apply_psd_icc(path, &mut img);
-    let fs = if img.width() == lw && img.height() == lh {
+    let (lw, lh) = crate::psd_preview::dimensions(path).unwrap_or((img.width(), img.height()));
+    let fs = if img.width() == lw.max(1) && img.height() == lh.max(1) {
         1.0
     } else {
         img.width() as f32 / lw.max(1) as f32
     };
-    Ok((img, fs, 1, lw.max(1), lh.max(1), false, 1.0))
+    Ok((img, fs, 1, lw.max(1), lh.max(1), false, 1.0, false))
 }
 
 fn build_background_base(
     path: &Path,
     page: usize,
-    layer: Option<usize>,
     kind: FileKind,
     pdf_base_scale: f32,
     is_cancelled: &dyn Fn() -> bool,
-) -> Result<(image::RgbaImage, f32, usize, u32, u32, bool, f32), String> {
+) -> Result<(image::RgbaImage, f32, usize, u32, u32, bool, f32, bool), String> {
     let is_vector = matches!(kind, FileKind::Pdf | FileKind::AiPdf);
-    if layer.is_none() && kind == FileKind::Psd {
+    if kind == FileKind::Psd {
         if let Ok(mut reader) = PsdRowReader::open(path) {
             let (lw, lh) = (reader.width.max(1), reader.height.max(1));
             if is_cancelled() {
                 return Err(ERR_CANCELLED.into());
             }
-            let wanted = || !is_cancelled();
-            if reader.has_real_merged_data()
-                && let Ok(mut fit_img) =
+            if reader.has_real_merged_data() {
+                let wanted = || !is_cancelled();
+                if let Ok(mut fit_img) =
                     reader.decode_fit_rgba(FIT_EDGE.min(lw.max(lh)).max(512), wanted)
-            {
-                if reader.color_mode == 3 || reader.color_mode == 9 {
-                    if let Some(icc) = &reader.icc_profile {
-                        apply_icc_if_needed(&mut fit_img, Some(icc), false);
+                {
+                    if reader.color_mode == 3 || reader.color_mode == 9 {
+                        if let Some(icc) = &reader.icc_profile {
+                            apply_icc_if_needed(&mut fit_img, Some(icc), false);
+                        }
                     }
+                    if is_cancelled() {
+                        return Err(ERR_CANCELLED.into());
+                    }
+                    let fs = if fit_img.width() == lw && fit_img.height() == lh {
+                        1.0
+                    } else {
+                        fit_img.width() as f32 / lw as f32
+                    };
+                    return Ok((fit_img, fs, 1, lw, lh, false, 1.0, false));
                 }
-                if is_cancelled() {
-                    return Err(ERR_CANCELLED.into());
-                }
-                let fs = if fit_img.width() == lw && fit_img.height() == lh {
-                    1.0
-                } else {
-                    fit_img.width() as f32 / lw as f32
-                };
-                return Ok((fit_img, fs, 1, lw, lh, false, 1.0));
-            }
-            if is_cancelled() {
-                return Err(ERR_CANCELLED.into());
             }
         }
-        return psd_fit_via_composite(path, is_cancelled);
+        return psd_embedded_base(path, is_cancelled);
     }
 
     if is_cancelled() {
@@ -2797,7 +2543,7 @@ fn build_background_base(
                 return Err(ERR_CANCELLED.into());
             }
             let (lw, lh) = dec.logical_size();
-            let (img, _) = decode_pdf_fit_interruptible(dec, PDF_FIT_EDGE, is_cancelled)?;
+            let (img, _) = dec.decode_fit_pdf_cancellable(PDF_FIT_EDGE, is_cancelled)?;
             if is_cancelled() {
                 return Err(ERR_CANCELLED.into());
             }
@@ -2814,12 +2560,13 @@ fn build_background_base(
                 lh,
                 true,
                 pdf_base_scale,
+                false,
             ))
         });
     }
 
     let pw_holder = decode::get_pdf_password(path);
-    let mut dec = RegionDecoder::open(path, page, layer, pdf_base_scale, pw_holder.as_deref())?;
+    let mut dec = RegionDecoder::open(path, page, pdf_base_scale, pw_holder.as_deref())?;
     let (lw, lh) = dec.logical_size();
     let long = lw.max(lh).max(1);
     let fit_edge = FIT_EDGE.min(long);
@@ -2845,59 +2592,43 @@ fn build_background_base(
         lh,
         is_vector,
         pdf_base_scale,
+        false,
     ))
 }
-
-/// 轻量读取文件元信息（尺寸、色彩模式、位深、DPI、页数、PSD 图层目录），绝不解码像素。
-pub fn read_lightweight_meta(
-    path: &Path,
-    page: usize,
-    kind: FileKind,
-) -> Result<
-    (
-        crate::decode::FileMeta,
-        Vec<crate::decode::PsdLayerInfo>,
-        usize,
-    ),
-    String,
-> {
-    read_lightweight_meta_cancellable(path, page, kind, &|| false)
-}
-
 pub fn read_lightweight_meta_cancellable(
     path: &Path,
     page: usize,
     kind: FileKind,
     is_cancelled: &dyn Fn() -> bool,
-) -> Result<
-    (
-        crate::decode::FileMeta,
-        Vec<crate::decode::PsdLayerInfo>,
-        usize,
-    ),
-    String,
-> {
-    use crate::decode::{FileMeta, PsdLayerInfo};
+) -> Result<(crate::decode::FileMeta, usize), String> {
+    use crate::decode::FileMeta;
     if is_cancelled() {
         return Err(ERR_CANCELLED.into());
     }
     if kind == FileKind::Psd {
-        if let Ok((mut meta, layers)) = crate::psd_rows::read_psd_meta_and_layers(path) {
-            meta.extra = "合并图实时分块渲染".into();
-            return Ok((meta, layers, 1));
+        if let Ok(meta) = crate::psd_rows::read_psd_meta(path) {
+            return Ok((meta, 1));
         }
+        if let Some((w, h)) = crate::psd_preview::dimensions(path) {
+            return Ok((
+                FileMeta {
+                    width: w,
+                    height: h,
+                    page_count: 1,
+                    ..Default::default()
+                },
+                1,
+            ));
+        }
+        return Err("PSD 文件头读取失败".into());
     }
     if matches!(kind, FileKind::Pdf | FileKind::AiPdf) {
         let bs = default_pdf_base_scale(path);
-        return with_shared_pdf_decoder(path, page, bs, || is_cancelled(), |dec| {
+        let res = with_shared_pdf_decoder(path, page, bs, is_cancelled, |dec| {
             let (lw, lh) = dec.logical_size();
             let pc = dec.page_count().max(1);
-            let pw_pt = pdf_page_pts_for_page(path, page)
-                .map(|(w, _)| w)
-                .unwrap_or(lw as f32 / bs);
-            let ph_pt = pdf_page_pts_for_page(path, page)
-                .map(|(_, h)| h)
-                .unwrap_or(lh as f32 / bs);
+            let pw_pt = (lw as f32 / bs).round();
+            let ph_pt = (lh as f32 / bs).round();
             Ok((
                 FileMeta {
                     width: lw,
@@ -2914,13 +2645,35 @@ pub fn read_lightweight_meta_cancellable(
                     ),
                     ..Default::default()
                 },
-                Vec::<PsdLayerInfo>::new(),
                 pc,
             ))
         });
+        return match res {
+            Ok(v) => Ok(v),
+            Err(e) if is_cancelled() || e.contains("取消") => Err(ERR_CANCELLED.into()),
+            Err(e) if decode::is_pdf_password_required_err(&e) => Err(e),
+            Err(_) => {
+                if let Some((pw, ph)) = pdf_page_pts_cancellable(path, page, is_cancelled) {
+                    let lw = (pw * bs).round().max(1.0) as u32;
+                    let lh = (ph * bs).round().max(1.0) as u32;
+                    return Ok((
+                        FileMeta {
+                            width: lw,
+                            height: lh,
+                            page_count: 1,
+                            color_mode: "矢量 PDF".into(),
+                            bit_depth: "矢量".into(),
+                            ..Default::default()
+                        },
+                        1,
+                    ));
+                }
+                Err("PDF 元信息读取失败".into())
+            }
+        };
     }
     if kind == FileKind::Tiff {
-        if let Ok(dec) = RegionDecoder::open(path, page, None, 1.0, None) {
+        if let Ok(dec) = RegionDecoder::open(path, page, 1.0, None) {
             let (lw, lh) = dec.logical_size();
             let pc = dec.page_count().max(1);
             return Ok((
@@ -2932,7 +2685,6 @@ pub fn read_lightweight_meta_cancellable(
                     bit_depth: "8 位/通道".into(),
                     ..Default::default()
                 },
-                Vec::new(),
                 pc,
             ));
         }
@@ -2977,7 +2729,6 @@ pub fn read_lightweight_meta_cancellable(
                         channels: 3,
                         ..Default::default()
                     },
-                    Vec::new(),
                     1,
                 ));
             }
@@ -3025,7 +2776,7 @@ mod tests {
             ty,
         };
         TileJob {
-            key: (PathBuf::from("a.png"), 0, None),
+            key: (PathBuf::from("a.png"), 0),
             kind: FileKind::Raster,
             id,
             padded_logical_rect: [0, 0, 512, 512],
@@ -3100,7 +2851,7 @@ mod tests {
             st.inflight.remove(&j.id);
         }
         assert!(
-            st.live_keys(&(PathBuf::from("a.png"), 0, None), 1)
+            st.live_keys(&(PathBuf::from("a.png"), 0), 1)
                 .is_empty()
         );
     }
@@ -3214,20 +2965,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn blank_psd_placeholder_detection_distinguishes_blank_and_solid() {
-        let blank = image::RgbaImage::new(64, 64);
-        assert!(is_blank_psd_image(&blank));
-        let solid = image::RgbaImage::from_pixel(64, 64, image::Rgba([200, 10, 30, 255]));
-        assert!(is_blank_psd_image(&solid));
-        let mut half = image::RgbaImage::from_pixel(64, 64, image::Rgba([200, 10, 30, 255]));
-        for y in 0..64 {
-            for x in 0..32 {
-                half.put_pixel(x, y, image::Rgba([10, 200, 30, 255]));
-            }
-        }
-        assert!(!is_blank_psd_image(&half));
-    }
 
     #[test]
     fn premultiplied_conversion_matches_expected_bytes() {

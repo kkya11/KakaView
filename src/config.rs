@@ -181,6 +181,9 @@ pub struct AppConfig {
     /// 启动时自动检查更新
     #[serde(default = "default_true")]
     pub auto_check_update: bool,
+    /// 用户取消勾选「本软件内打开」的格式（小写、不带点前缀）
+    #[serde(default)]
+    pub disabled_in_app_exts: HashSet<String>,
 }
 
 fn default_ui_scale() -> f32 {
@@ -355,6 +358,7 @@ impl Default for AppConfig {
             reduce_motion: None,
             update_feed_url: String::new(),
             auto_check_update: true,
+            disabled_in_app_exts: HashSet::new(),
         }
     }
 }
@@ -529,6 +533,23 @@ impl AppConfig {
                 #[cfg(debug_assertions)]
                 eprintln!("序列化配置失败：{e}");
             }
+        }
+    }
+
+    pub fn is_format_enabled_in_app(&self, ext: &str) -> bool {
+        let key = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+        !self.disabled_in_app_exts.contains(&key)
+    }
+
+    pub fn set_format_enabled_in_app(&mut self, ext: &str, enabled: bool) {
+        let key = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+        if key.is_empty() {
+            return;
+        }
+        if enabled {
+            self.disabled_in_app_exts.remove(&key);
+        } else {
+            self.disabled_in_app_exts.insert(key);
         }
     }
 
@@ -746,6 +767,30 @@ mod tests {
         assert_eq!(all.len(), 3);
         assert!(all[0].eq_ignore_ascii_case("blue"));
         assert_eq!(&all[1..], &["旅行".to_string(), "架构".to_string()]);
+    }
+
+    #[test]
+    fn per_format_in_app_toggle_and_serde_defaults() {
+        let legacy: AppConfig = serde_json::from_str("{}").unwrap();
+        assert!(legacy.is_format_enabled_in_app("ai"));
+        assert!(legacy.is_format_enabled_in_app(".PSD"));
+        assert!(legacy.disabled_in_app_exts.is_empty());
+
+        let mut cfg = AppConfig::default();
+        cfg.set_format_enabled_in_app(".AI", false);
+        assert!(!cfg.is_format_enabled_in_app("ai"));
+        assert!(!cfg.is_format_enabled_in_app(".Ai"));
+        assert!(cfg.is_format_enabled_in_app("psd"));
+        assert!(cfg.disabled_in_app_exts.contains("ai"));
+        assert!(!cfg.disabled_in_app_exts.contains(".AI"));
+
+        cfg.set_format_enabled_in_app("aI", true);
+        assert!(cfg.is_format_enabled_in_app("ai"));
+        assert!(!cfg.disabled_in_app_exts.contains("ai"));
+
+        cfg.set_format_enabled_in_app(".pdf", false);
+        let back: AppConfig = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert!(!back.is_format_enabled_in_app("PDF"));
     }
 
     #[test]

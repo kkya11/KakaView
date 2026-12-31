@@ -696,26 +696,68 @@ impl KakaViewApp {
     }
 
     pub(super) fn draw_assoc_window(&mut self, ctx: &egui::Context) {
+        #[derive(Clone, Default)]
+        struct GroupRowState {
+            default_app: Option<String>,
+            open_with_count: usize,
+        }
+        #[derive(Clone, Default)]
+        struct AssocModalCache {
+            queried_at: f64,
+            rows: Vec<GroupRowState>,
+            default_count: usize,
+            context_menu_reg: bool,
+        }
+
+        let cache_id = Id::new("assoc-modal-group-cache");
         let anim_id = Id::new("assoc-modal-anim");
         let shown_id = Id::new("assoc-modal-shown");
         if !self.assoc_open {
-            ctx.data_mut(|d| d.remove_temp::<bool>(shown_id));
+            ctx.data_mut(|d| {
+                d.remove_temp::<bool>(shown_id);
+                d.remove_temp::<std::sync::Arc<AssocModalCache>>(cache_id);
+            });
             return;
         }
-        let now_s = ctx.input(|i| i.time as f32);
-        let need_query = match &self.assoc_stats_cache {
-            None => true,
-            Some((t, _, _, _)) => now_s - *t > 1.5,
-        };
-        if need_query {
-            let (n, total) = assoc::default_stats();
-            let exts: Vec<Option<String>> = assoc::ALL_EXTS
+
+        let now_s = ctx.input(|i| i.time);
+        let stale = ctx
+            .data(|d| d.get_temp::<std::sync::Arc<AssocModalCache>>(cache_id))
+            .is_none_or(|c| now_s - c.queried_at > 2.0);
+        if stale {
+            let mut rows = Vec::with_capacity(assoc::FORMAT_GROUPS.len());
+            for group in assoc::FORMAT_GROUPS {
+                let open_with_count = group
+                    .exts
+                    .iter()
+                    .filter(|ext| assoc::is_format_open_with_registered(ext))
+                    .count();
+                rows.push(GroupRowState {
+                    default_app: assoc::current_default_app_name(group.exts[0]),
+                    open_with_count,
+                });
+            }
+            let default_count = assoc::ALL_EXTS
                 .iter()
-                .map(|e| assoc::current_default_progid(e))
-                .collect();
-            self.assoc_stats_cache = Some((now_s, n, total, exts));
+                .filter(|ext| assoc::is_kakaview_default(ext))
+                .count();
+            ctx.data_mut(|d| {
+                d.insert_temp(
+                    cache_id,
+                    std::sync::Arc::new(AssocModalCache {
+                        queried_at: now_s,
+                        rows,
+                        default_count,
+                        context_menu_reg: assoc::is_context_menu_registered(),
+                    }),
+                );
+            });
         }
-        // anim_value 首次调用直接返回目标值：打开的第一帧先把种子置 0，之后每帧向 1 推进
+        let cache = ctx
+            .data(|d| d.get_temp::<std::sync::Arc<AssocModalCache>>(cache_id))
+            .unwrap_or_else(|| std::sync::Arc::new(AssocModalCache::default()));
+        ctx.request_repaint_after(Duration::from_millis(500));
+
         if !ctx.data_mut(|d| d.get_temp::<bool>(shown_id).unwrap_or(false)) {
             let _ = theme::anim_value(ctx, anim_id, 0.0, theme::Motion::Base);
             ctx.data_mut(|d| d.insert_temp(shown_id, true));
@@ -723,18 +765,17 @@ impl KakaViewApp {
         let t = theme::anim_value(ctx, anim_id, 1.0, theme::Motion::Base);
         let pal = theme::active_palette();
         let screen = ctx.content_rect();
-        // 宽度按屏幕自适应（小屏不超出）
-        let width =
-            500.0f32.min((screen.width() - 2.0 * theme::space::XL).max(theme::space::XL * 8.0));
-        // 正文可滚动：屏幕高度减去四周留白、标题行（图标 2×ICON_LG）与底部按钮
+        let width = 580.0f32.min((screen.width() - 2.0 * theme::space::XL).max(300.0));
         let body_max = (screen.height()
             - 2.0 * theme::space::XL
             - 2.0 * theme::space::L
-            - 2.0 * theme::size::ICON_LG
-            - theme::size::BUTTON
-            - 2.0 * theme::space::M)
+            - 60.0
+            - 2.0 * theme::space::M
+            - 28.0)
             .max(theme::space::XL * 4.0);
         let mut close_clicked = false;
+        let mut invalidate_cache = false;
+
         let scale = 0.98 + 0.02 * t;
         let xform = egui::emath::TSTransform::new(screen.center().to_vec2() * (1.0 - scale), scale);
         egui::Modal::new(Id::new("assoc-modal"))
@@ -759,16 +800,12 @@ impl KakaViewApp {
                             ui.set_opacity(t);
                             ui.set_width(width);
 
-                            let (count, total) = self
-                                .assoc_stats_cache
-                                .as_ref()
-                                .map(|c| (c.1, c.2))
-                                .unwrap_or((0, assoc::ALL_EXTS.len()));
-
+                            let in_app_count = assoc::enabled_format_exts(&self.st.config).len();
+                            let total = assoc::ALL_EXTS.len();
                             ui.horizontal(|ui| {
                                 if let Some(tex) = &self.brand_tex {
                                     let (r, _) =
-                                        ui.allocate_exact_size(vec2(46.0, 46.0), Sense::hover());
+                                        ui.allocate_exact_size(vec2(40.0, 40.0), Sense::hover());
                                     ui.painter().image(
                                         tex.id(),
                                         r,
@@ -778,15 +815,15 @@ impl KakaViewApp {
                                 }
                                 ui.add_space(theme::space::XS);
                                 ui.vertical(|ui| {
-                                    ui.add_space(theme::space::XXS);
                                     ui.label(
-                                        egui::RichText::new("设为默认看图器")
+                                        egui::RichText::new("文件关联与打开方式")
                                             .font(theme::font_title())
                                             .color(pal.ink),
                                     );
                                     ui.label(
                                         egui::RichText::new(format!(
-                                            "当前已默认用 KakaView 打开：{count} / {total} 种格式"
+                                            "本软件内 {in_app_count}/{total} 种 · 系统默认 KakaView {} 种",
+                                            cache.default_count
                                         ))
                                         .font(theme::font_body())
                                         .color(pal.muted),
@@ -815,83 +852,71 @@ impl KakaViewApp {
                             egui::ScrollArea::vertical()
                                 .max_height(body_max)
                                 .show(ui, |ui| {
-                                    let (bar_r, _) = ui.allocate_exact_size(
-                                        vec2(ui.available_width(), 6.0),
-                                        Sense::hover(),
-                                    );
-                                    ui.painter().rect_filled(
-                                        bar_r,
-                                        theme::radius_pill(6.0),
-                                        pal.surface_muted,
-                                    );
-                                    if count > 0 {
-                                        let frac = count as f32 / total.max(1) as f32;
-                                        let fr = Rect::from_min_max(
-                                            bar_r.min,
-                                            pos2(bar_r.min.x + bar_r.width() * frac, bar_r.max.y),
-                                        );
-                                        ui.painter().rect_filled(
-                                            fr,
-                                            theme::radius_pill(6.0),
-                                            pal.accent,
-                                        );
-                                    }
-
-                                    ui.add_space(theme::space::L);
                                     ui.add(
                                         egui::Label::new(
                                             egui::RichText::new(
-                                                "Windows 不允许软件直接修改默认应用，需要你亲自确认。点击下方按钮后，系统会打开「默认应用」设置页：在「照片查看器」里选择「KakaView」，或点「按应用设置默认值」逐个格式指定。",
+                                                "本软件内：浏览文件夹是否加载该格式（取消后若它仍是 KakaView 默认打开，会自动交还给其他软件）。\n右键打开方式：右键「打开方式」里是否出现 KakaView。选择软件…：临时选一款软件打开。",
                                             )
                                             .font(theme::font_body())
                                             .color(pal.ink_soft),
                                         )
                                         .wrap(),
                                     );
+                                    ui.add_space(theme::space::S);
 
-                                    ui.add_space(theme::space::M);
-                                    if widgets::Button::new("设为默认看图器（打开系统设置页）")
-                                        .variant(widgets::ButtonVariant::Primary)
-                                        .size(widgets::ButtonSize::Lg)
-                                        .icon(Icon::Check)
-                                        .full_width(true)
-                                        .show(ui, Id::new("assoc-oneclick"))
-                                        .clicked()
-                                    {
-                                        match assoc::register_all_association(true) {
-                                            Ok(()) => {
-                                                if assoc::launch_system_default_settings().is_err() {
-                                                    self.st.toast("无法自动打开系统设置，请手动到「设置 → 应用 → 默认应用」选择 KakaView");
-                                                } else {
-                                                    self.st.toast_accent("已打开系统「默认应用」设置页，选择「KakaView」即可");
-                                                }
-                                            }
-                                            Err(e) => self.st.toast(format!("注册文件关联失败：{e}")),
-                                        }
-                                        self.assoc_stats_cache = None;
-                                    }
-
-                                    ui.add_space(theme::space::M);
-                                    ui.horizontal(|ui| {
-                                        if widgets::Button::new("加入右键「打开方式」")
-                                            .variant(widgets::ButtonVariant::Secondary)
-                                            .icon(Icon::Page)
-                                            .show(ui, Id::new("assoc-open-with"))
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing =
+                                            vec2(theme::space::S, theme::space::S);
+                                        if widgets::Button::new("设为默认看图器（系统设置）")
+                                            .variant(widgets::ButtonVariant::Primary)
+                                            .size(widgets::ButtonSize::Sm)
+                                            .icon(Icon::Check)
+                                            .show(ui, Id::new("assoc-set-default"))
+                                            .on_hover_text("Windows 不允许软件直接改默认应用。点击后会把你勾了「本软件内」的格式加入候选，并打开系统「默认应用」设置页由你亲自确认。")
                                             .clicked()
                                         {
-                                            match assoc::register_open_with_only() {
-                                                Ok(()) => self.st.toast_accent("已加入所有支持格式的「打开方式」列表"),
-                                                Err(e) => self.st.toast_error(e),
+                                            match assoc::register_default_candidates_for_cfg(
+                                                &self.st.config,
+                                            ) {
+                                                Ok(()) => {
+                                                    if assoc::launch_system_default_settings()
+                                                        .is_err()
+                                                    {
+                                                        self.st.toast_error("无法自动打开系统设置，请手动到「设置 → 应用 → 默认应用」选择 KakaView");
+                                                    } else {
+                                                        self.st.toast_accent("已加入候选，请在 Windows「默认应用」页面确认 KakaView");
+                                                    }
+                                                }
+                                                Err(e) => {
+                                                    self.st.toast_error(format!("写入文件关联失败：{e}"))
+                                                }
                                             }
+                                            invalidate_cache = true;
                                         }
-                                        let ctx_reg = assoc::is_context_menu_registered();
+                                        ui.add_enabled_ui(self.st.current_path().is_some(), |ui| {
+                                            if widgets::Button::new("当前文件选软件打开…")
+                                                .variant(widgets::ButtonVariant::Secondary)
+                                                .icon(Icon::External)
+                                                .size(widgets::ButtonSize::Sm)
+                                                .show(ui, Id::new("assoc-open-current-other"))
+                                                .clicked()
+                                                && let Some(path) =
+                                                    self.st.current_path().map(Path::to_path_buf)
+                                            {
+                                                if let Err(e) = platform::open_with_dialog(&path) {
+                                                    self.st.toast_error(e);
+                                                }
+                                                invalidate_cache = true;
+                                            }
+                                        });
+                                        let ctx_reg = cache.context_menu_reg;
                                         if widgets::Button::new(if ctx_reg {
                                             "右键「用 KakaView 查看」：已开启"
                                         } else {
                                             "右键「用 KakaView 查看」：未开启"
                                         })
-                                        .variant(widgets::ButtonVariant::Secondary)
-                                        .icon(Icon::External)
+                                        .variant(widgets::ButtonVariant::Ghost)
+                                        .size(widgets::ButtonSize::Sm)
                                         .show(ui, Id::new("assoc-ctx-menu"))
                                         .clicked()
                                         {
@@ -908,70 +933,168 @@ impl KakaViewApp {
                                                 }
                                                 Err(e) => self.st.toast_error(e),
                                             }
+                                            invalidate_cache = true;
                                         }
                                     });
 
-                                    ui.add_space(theme::space::L);
-                                    ui.separator();
-                                    ui.add_space(theme::space::M);
-                                    ui.label(
-                                        egui::RichText::new("支持的格式（高亮框 = 当前默认由 KakaView 打开，悬停查看当前默认程序）")
-                                            .font(theme::font_caption())
-                                            .color(pal.muted),
-                                    );
                                     ui.add_space(theme::space::S);
+                                    ui.separator();
+                                    ui.add_space(theme::space::XS);
 
-                                    let exts_snapshot: Vec<Option<String>> = self
-                                        .assoc_stats_cache
-                                        .as_ref()
-                                        .map(|c| c.3.clone())
-                                        .unwrap_or_default();
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                                        for (idx, ext) in assoc::ALL_EXTS.iter().enumerate() {
-                                            let cur =
-                                                exts_snapshot.get(idx).and_then(|x| x.clone());
-                                            let mine = cur
-                                                .as_deref()
-                                                .map(|p| p.starts_with("KakaView."))
-                                                .unwrap_or(false);
-                                            let txt = ext.to_uppercase();
-                                            let (r, resp) = ui.allocate_exact_size(
-                                                vec2(48.0, 25.0),
-                                                Sense::hover(),
+                                    for (idx, group) in assoc::FORMAT_GROUPS.iter().enumerate() {
+                                        let row_exts: &'static [&'static str] = group.exts;
+                                        let cached_row = cache.rows.get(idx);
+                                        let open_with_count =
+                                            cached_row.map(|r| r.open_with_count).unwrap_or_else(
+                                                || {
+                                                    row_exts
+                                                        .iter()
+                                                        .filter(|ext| {
+                                                            assoc::is_format_open_with_registered(
+                                                                ext,
+                                                            )
+                                                        })
+                                                        .count()
+                                                },
                                             );
-                                            ui.painter().rect_filled(
-                                                r,
-                                                RADIUS_CONTROL,
-                                                if mine { pal.accent_soft } else { pal.chip_bg },
-                                            );
-                                            ui.painter().rect_stroke(
-                                                r,
-                                                RADIUS_CONTROL,
-                                                Stroke::new(
-                                                    1.0,
-                                                    if mine {
-                                                        pal.accent.gamma_multiply(0.45)
-                                                    } else {
-                                                        pal.border
-                                                    },
-                                                ),
-                                                StrokeKind::Inside,
-                                            );
-                                            ui.painter().text(
-                                                r.center(),
-                                                Align2::CENTER_CENTER,
-                                                &txt,
-                                                font_medium(10.0),
-                                                if mine { pal.accent_text } else { pal.ink_soft },
-                                            );
-                                            let tip = match cur {
-                                                Some(ref p) => format!(".{ext} 当前默认：{p}"),
-                                                None => format!(".{ext} 当前未关联"),
-                                            };
-                                            let _ = tooltip(resp, &tip, "");
-                                        }
-                                    });
+                                        let default_app = cached_row.and_then(|r| r.default_app.clone());
+                                        let in_app_all = row_exts
+                                            .iter()
+                                            .all(|ext| self.st.config.is_format_enabled_in_app(ext));
+                                        let open_with_all = open_with_count == row_exts.len();
+                                        let (bg, border) = if in_app_all {
+                                            (pal.chip_bg, pal.border)
+                                        } else {
+                                            (pal.surface_muted, pal.border)
+                                        };
+                                        Frame::new()
+                                            .fill(bg)
+                                            .stroke(Stroke::new(1.0, border))
+                                            .corner_radius(RADIUS_CONTROL)
+                                            .inner_margin(Margin::symmetric(8, 4))
+                                            .show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                ui.horizontal(|ui| {
+                                                    ui.vertical(|ui| {
+                                                        ui.label(
+                                                            egui::RichText::new(group.label)
+                                                                .font(theme::font_medium(
+                                                                    theme::TYPE_LABEL,
+                                                                ))
+                                                                .color(pal.ink),
+                                                        );
+                                                        ui.label(
+                                                            egui::RichText::new(format!(
+                                                                "系统默认（.{}）：{}",
+                                                                row_exts[0],
+                                                                default_app
+                                                                    .as_deref()
+                                                                    .unwrap_or("未设置")
+                                                            ))
+                                                            .font(theme::font_caption())
+                                                            .color(pal.muted),
+                                                        );
+                                                    });
+                                                    ui.with_layout(
+                                                        Layout::right_to_left(Align::Center),
+                                                        |ui| {
+                                                            if widgets::Button::new("选择软件…")
+                                                                .variant(widgets::ButtonVariant::Ghost)
+                                                                .size(widgets::ButtonSize::Sm)
+                                                                .show(
+                                                                    ui,
+                                                                    Id::new("assoc-pick-app")
+                                                                        .with(idx),
+                                                                )
+                                                                .on_hover_text("临时选择一款软件打开此格式的文件；系统默认应用请在上方「设为默认看图器」或 Windows 设置中修改")
+                                                                .clicked()
+                                                            {
+                                                                let real_sample = self
+                                                                    .st
+                                                                    .all_files
+                                                                    .iter()
+                                                                    .chain(self.st.files.iter())
+                                                                    .find(|p| {
+                                                                        p.extension()
+                                                                            .and_then(|e| e.to_str())
+                                                                            .is_some_and(|e| {
+                                                                                row_exts
+                                                                                    .iter()
+                                                                                    .any(|g| e.eq_ignore_ascii_case(g))
+                                                                            })
+                                                                    })
+                                                                    .cloned();
+                                                                let sample_dir = std::env::temp_dir()
+                                                                    .join(
+                                                                        "kakaview-openwith-samples",
+                                                                    );
+                                                                match assoc::sample_file_for_open_with(
+                                                                    &sample_dir,
+                                                                    row_exts[0],
+                                                                    real_sample.as_deref(),
+                                                                ) {
+                                                                    Some(p) => {
+                                                                        if let Err(e) =
+                                                                            platform::open_with_dialog(
+                                                                                &p,
+                                                                            )
+                                                                        {
+                                                                            self.st.toast_error(e);
+                                                                        }
+                                                                        invalidate_cache = true;
+                                                                    }
+                                                                    None => self
+                                                                        .st
+                                                                        .toast_error("无法准备格式样本文件"),
+                                                                }
+                                                            }
+
+                                                            let mut ow = open_with_all;
+                                                            if widgets::checkbox(
+                                                                ui,
+                                                                &mut ow,
+                                                                "右键打开方式",
+                                                            ) {
+                                                                if let Err(e) = assoc::set_formats_open_with(
+                                                                    row_exts,
+                                                                    ow,
+                                                                ) {
+                                                                    self.st.toast_error(e);
+                                                                }
+                                                                invalidate_cache = true;
+                                                            }
+
+                                                            let mut in_app = in_app_all;
+                                                            if widgets::checkbox(
+                                                                ui,
+                                                                &mut in_app,
+                                                                "本软件内",
+                                                            ) {
+                                                                for ext in row_exts {
+                                                                    self.st
+                                                                        .config
+                                                                        .set_format_enabled_in_app(
+                                                                            ext, in_app,
+                                                                        );
+                                                                }
+                                                                if !in_app {
+                                                                    let released = assoc::release_kakaview_defaults_for_disabled(
+                                                                        &self.st.config,
+                                                                    );
+                                                                    if released > 0 {
+                                                                        self.st.toast_accent(format!("已解除 {released} 种格式的 KakaView 默认关联，系统双击将回退其它软件"));
+                                                                    }
+                                                                }
+                                                                self.st.save_config_async();
+                                                                self.st.refresh_browse_view();
+                                                                invalidate_cache = true;
+                                                            }
+                                                        },
+                                                    );
+                                                });
+                                            });
+                                        ui.add_space(theme::space::XS);
+                                    }
                                 });
 
                             ui.add_space(theme::space::M);
@@ -979,32 +1102,40 @@ impl KakaViewApp {
                                 if widgets::Button::new("刷新状态")
                                     .variant(widgets::ButtonVariant::Secondary)
                                     .icon(Icon::Reset)
+                                    .size(widgets::ButtonSize::Sm)
                                     .show(ui, Id::new("assoc-refresh"))
                                     .clicked()
                                 {
-                                    self.assoc_stats_cache = None;
+                                    invalidate_cache = true;
                                 }
-                                let label = if self.assoc_confirm_unreg {
-                                    "再点一次确认移除所有关联"
-                                } else {
-                                    "卸载文件关联与右键菜单…"
-                                };
-                                if widgets::Button::new(label)
-                                    .variant(widgets::ButtonVariant::Danger)
-                                    .show(ui, Id::new("assoc-uninstall"))
-                                    .clicked()
-                                {
-                                    if self.assoc_confirm_unreg {
-                                        match assoc::unregister_all_association() {
-                                            Ok(()) => self.st.toast("已移除 KakaView 写入的文件关联与右键菜单"),
-                                            Err(e) => self.st.toast_error(e),
-                                        }
-                                        self.assoc_confirm_unreg = false;
-                                        self.assoc_stats_cache = None;
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let label = if self.assoc_confirm_unreg {
+                                        "再点一次确认移除全部关联"
                                     } else {
-                                        self.assoc_confirm_unreg = true;
+                                        "移除 KakaView 全部关联…"
+                                    };
+                                    if widgets::Button::new(label)
+                                        .variant(widgets::ButtonVariant::Danger)
+                                        .size(widgets::ButtonSize::Sm)
+                                        .show(ui, Id::new("assoc-uninstall"))
+                                        .clicked()
+                                    {
+                                        if self.assoc_confirm_unreg {
+                                            match assoc::unregister_all_association() {
+                                                Ok(()) => {
+                                                    self.st.config.auto_context_menu = false;
+                                                    self.st.save_config_async();
+                                                    self.st.toast("已移除 KakaView 写入的文件关联与右键菜单");
+                                                }
+                                                Err(e) => self.st.toast_error(e),
+                                            }
+                                            self.assoc_confirm_unreg = false;
+                                        } else {
+                                            self.assoc_confirm_unreg = true;
+                                        }
+                                        invalidate_cache = true;
                                     }
-                                }
+                                });
                             });
                         });
                 };
@@ -1014,6 +1145,9 @@ impl KakaViewApp {
                     content(ui);
                 }
             });
+        if invalidate_cache {
+            ctx.data_mut(|d| d.remove_temp::<std::sync::Arc<AssocModalCache>>(cache_id));
+        }
         self.assoc_open = !close_clicked;
     }
 

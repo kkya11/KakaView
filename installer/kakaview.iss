@@ -2,7 +2,7 @@
 ; Build via scripts/package-installer.ps1 (produces dist/KakaView-Setup-<version>.exe)
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.4"
+  #define MyAppVersion "1.0.5"
 #endif
 #ifndef StageDir
   #define StageDir "..\dist\KakaView"
@@ -60,7 +60,7 @@ TaskAssoc=注册文件“打开方式”与右键“用 KakaView 查看”菜单
 TaskThumbnail=启用资源管理器缩略图（PSD/PSB/AI/PDF/EPS/SVG/TIFF，需要管理员授权）
 TaskDesktopIcon=在桌面创建快捷方式
 UninstallDeleteData=是否同时删除 KakaView 的个人设置、收藏与缩略图缓存？%n%n选择“是”将彻底清理所有配置和缓存文件；选择“否”仅卸载程序并保留个人配置，方便以后重装继续使用。
-PostInstallHint=提示：如需将 KakaView 设为默认看图软件，请打开程序后点击右上角「…」→「设为默认看图器」，在 Windows 设置中确认即可。
+PostInstallHint=提示：如需按格式选择打开方式或将 KakaView 设为默认看图软件，请打开程序后点击右上角「…」→「文件关联与打开方式」，在 Windows 设置中确认即可。
 
 [Tasks]
 Name: "assoc"; Description: "{cm:TaskAssoc}"; GroupDescription: "文件关联："; Flags: checkedonce

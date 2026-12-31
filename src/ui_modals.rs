@@ -757,7 +757,7 @@ impl super::KakaViewApp {
                                     .wrap(),
                                 );
                                 ui.add_space(theme::space::S);
-                                if widgets::Button::new("默认看图器与右键菜单设置")
+                                if widgets::Button::new("文件关联与打开方式")
                                     .variant(widgets::ButtonVariant::Secondary)
                                     .size(widgets::ButtonSize::Sm)
                                     .icon(Icon::External)
@@ -765,7 +765,6 @@ impl super::KakaViewApp {
                                     .clicked()
                                 {
                                     self.assoc_open = true;
-                                    self.assoc_stats_cache = None;
                                     self.st.show_help = false;
                                 }
                             } else {
@@ -791,7 +790,7 @@ impl super::KakaViewApp {
                                         vec2(right_w, theme::size::CONTROL),
                                         Layout::right_to_left(Align::Center),
                                         |ui| {
-                                            if widgets::Button::new("默认看图器与右键菜单设置")
+                                            if widgets::Button::new("文件关联与打开方式")
                                                 .variant(widgets::ButtonVariant::Secondary)
                                                 .size(widgets::ButtonSize::Sm)
                                                 .icon(Icon::External)
@@ -799,7 +798,6 @@ impl super::KakaViewApp {
                                                 .clicked()
                                             {
                                                 self.assoc_open = true;
-                                                self.assoc_stats_cache = None;
                                                 self.st.show_help = false;
                                             }
                                         },

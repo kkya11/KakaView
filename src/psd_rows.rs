@@ -5,6 +5,7 @@ use std::path::Path;
 use image::RgbaImage;
 
 const MAX_IO_BAND_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_RESOURCE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_ICC_BYTES: u32 = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
@@ -16,23 +17,6 @@ enum CompressionMode {
         length: u64,
         prediction: bool,
     },
-}
-
-struct ZipBandCache {
-    y0: u32,
-    y1: u32,
-    offset: u64,
-    data: Vec<u8>,
-}
-
-struct ZipStream {
-    decomp: flate2::Decompress,
-    input: Vec<u8>,
-    input_base: u64,
-    input_filled: usize,
-    stream_read: u64,
-    out_buf: Vec<u8>,
-    stream_pos: u64,
 }
 
 /// 只读 PSD/PSB 合并图行偏移索引与局部解码器。
@@ -56,8 +40,28 @@ pub struct PsdRowReader {
     palette: Vec<u8>,
     read_buf: Vec<u8>,
     row_buf: Vec<u8>,
-    zip_cache: Option<ZipBandCache>,
-    zip_stream: Option<ZipStream>,
+    zip_cursor: Option<ZipCursor>,
+    #[cfg(test)]
+    zip_inflated_bytes: usize,
+}
+
+/// 常驻 ZIP 合并图前向解压游标：仅持有压缩输入缓冲、解压块缓冲、当前行组装缓冲与解压器状态，
+/// 不缓存整幅像素平面。后续请求行区间在当前行位置之后时直接断点续传，避免瓦片乱序反复从头解压。
+struct ZipCursor {
+    offset: u64,
+    length: u64,
+    prediction: bool,
+    decomp: flate2::Decompress,
+    input: Vec<u8>,
+    in_base: u64,
+    in_filled: usize,
+    stream_read: u64,
+    cur_plane: usize,
+    cur_row: u32,
+    cur_filled: usize,
+    chunk_len: usize,
+    chunk_pos: usize,
+    chunk_buf: Vec<u8>,
 }
 
 impl PsdRowReader {
@@ -459,8 +463,9 @@ impl PsdRowReader {
             palette,
             read_buf: Vec::new(),
             row_buf: vec![0u8; row_bytes],
-            zip_cache: None,
-            zip_stream: None,
+            zip_cursor: None,
+            #[cfg(test)]
+            zip_inflated_bytes: 0,
         })
     }
 
@@ -509,36 +514,27 @@ impl PsdRowReader {
         out.resize(byte_len, 255);
 
         if self.color_mode == 4 {
-            self.decode_planes_into(
-                &[(0, 0), (1, 1), (2, 2), (3, 3)],
-                x0,
-                y0,
-                w,
-                h,
-                &mut out,
-                4,
-                cancel,
-            )?;
-            for px in out.chunks_exact_mut(4) {
-                let k_ink = u32::from(px[3]);
-                let c = ((u32::from(px[0]) * k_ink + 127) / 255) as u8;
-                let m = ((u32::from(px[1]) * k_ink + 127) / 255) as u8;
-                let y = ((u32::from(px[2]) * k_ink + 127) / 255) as u8;
-                px[0] = c;
-                px[1] = m;
-                px[2] = y;
-            }
-            if self.merged_alpha {
+            if matches!(self.mode, CompressionMode::Zip { .. }) {
+                let mut cmyk = vec![0u8; pixels * 4];
+                self.decode_cmyk_zip_region(x0, y0, w, h, &mut cmyk, &mut out, cancel)?;
+            } else {
+                let mut cmyk = vec![0u8; pixels * 4];
                 self.decode_planes_into(
-                    &[(usize::from(self.color_channels), 3)],
-                    x0,
-                    y0,
-                    w,
-                    h,
-                    &mut out,
-                    4,
-                    cancel,
+                    &[(0, 0), (1, 1), (2, 2), (3, 3)],
+                    x0, y0, w, h, &mut cmyk, 4, cancel,
                 )?;
+                crate::color_mgmt::psd_stored_cmyk_to_rgba(
+                    &cmyk,
+                    &mut out,
+                    pixels,
+                    self.icc_profile.as_deref(),
+                )?;
+                if self.merged_alpha {
+                    self.decode_planes_into(
+                        &[(usize::from(self.color_channels), 3)],
+                        x0, y0, w, h, &mut out, 4, cancel,
+                    )?;
+                }
             }
             if cancel() {
                 return Err("已取消".into());
@@ -615,8 +611,7 @@ impl PsdRowReader {
         RgbaImage::from_raw(w, h, out).ok_or_else(|| "RGBA 图像缓冲尺寸不匹配".to_string())
     }
 
-    /// 返回原始 alpha 平面覆盖值（0..255，1 字节/像素，长度 `w*h`，行主序，未做反预乘或反白底 matte）。
-    /// 无合并 alpha 时返回 `Ok(None)`。
+
     pub fn decode_region_alpha(
         &mut self,
         x0: u32,
@@ -624,8 +619,22 @@ impl PsdRowReader {
         w: u32,
         h: u32,
     ) -> Result<Option<Vec<u8>>, String> {
+        self.decode_region_alpha_cancellable(x0, y0, w, h, &|| false)
+    }
+
+    pub fn decode_region_alpha_cancellable(
+        &mut self,
+        x0: u32,
+        y0: u32,
+        w: u32,
+        h: u32,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Option<Vec<u8>>, String> {
         if !self.merged_alpha {
             return Ok(None);
+        }
+        if cancel() {
+            return Err("已取消".into());
         }
         self.check_rect(x0, y0, w, h)?;
         let pixels = usize::try_from(u64::from(w) * u64::from(h))
@@ -639,7 +648,7 @@ impl PsdRowReader {
             h,
             &mut out,
             1,
-            &|| false,
+            cancel,
         )?;
         Ok(Some(out))
     }
@@ -692,6 +701,128 @@ impl PsdRowReader {
         Ok(out)
     }
 
+    /// 解码 CMYK 合并图并转 RGBA：ZIP 模式下颜色与合并 alpha 一趟流式解压完成，全程响应 `cancel`。
+    pub fn decode_region_cmyk_rgba_cancellable(
+        &mut self,
+        x0: u32,
+        y0: u32,
+        w: u32,
+        h: u32,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<RgbaImage, String> {
+        if self.color_mode != 4 {
+            return Err(format!(
+                "CMYK 解码仅支持 CMYK 色彩模式，当前为 {}",
+                self.color_mode
+            ));
+        }
+        self.check_rect(x0, y0, w, h)?;
+        let pixels = usize::try_from(u64::from(w) * u64::from(h))
+            .map_err(|_| "区域像素数溢出".to_string())?;
+        let mut cmyk = Vec::new();
+        cmyk.try_reserve_exact(pixels * 4)
+            .map_err(|_| "CMYK 输出缓冲分配失败".to_string())?;
+        cmyk.resize(pixels * 4, 0);
+        let mut raw = vec![255u8; pixels * 4];
+        let with_alpha = self.merged_alpha;
+        if matches!(self.mode, CompressionMode::Zip { .. }) {
+            self.decode_cmyk_zip_region(x0, y0, w, h, &mut cmyk, &mut raw, cancel)?;
+        } else {
+            self.decode_planes_into(
+                &[(0, 0), (1, 1), (2, 2), (3, 3)],
+                x0, y0, w, h, &mut cmyk, 4, cancel,
+            )?;
+            crate::color_mgmt::psd_stored_cmyk_to_rgba(
+                &cmyk,
+                &mut raw,
+                pixels,
+                self.icc_profile.as_deref(),
+            )?;
+            if with_alpha {
+                self.decode_planes_into(
+                    &[(usize::from(self.color_channels), 3)],
+                    x0, y0, w, h, &mut raw, 4, cancel,
+                )?;
+            }
+        }
+        if cancel() {
+            return Err("已取消".into());
+        }
+        RgbaImage::from_raw(w, h, raw).ok_or_else(|| "CMYK 区域 RGBA 尺寸不匹配".into())
+    }
+
+    /// ZIP CMYK 区域：CMYK 4 平面写入 `cmyk`，alpha 平面先解到行内再暂存到 `cmyk` 尾部？不——
+    /// 颜色转换必须在 C/M/Y/K 齐了之后才能做，而 alpha 平面（通道 4）排在 K（通道 3）之后。
+    /// 为避免重开流，alpha 行先直接写到一块独立的 `pixels` 字节缓冲，颜色 4 平面流式转好后再回填 alpha。
+    fn decode_cmyk_zip_region(
+        &mut self,
+        x0: u32,
+        y0: u32,
+        w: u32,
+        h: u32,
+        cmyk: &mut [u8],
+        out: &mut [u8],
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<(), String> {
+        let pixels = (w as usize) * (h as usize);
+        let mut alpha = if self.merged_alpha {
+            vec![255u8; pixels]
+        } else {
+            Vec::new()
+        };
+        let depth = self.depth;
+        let w_usize = w as usize;
+        let cc = usize::from(self.color_channels);
+        let mut planes = vec![0usize, 1, 2, 3];
+        if self.merged_alpha {
+            planes.push(cc);
+        }
+        self.stream_zip_rows(
+            y0,
+            y0 + h,
+            &planes,
+            cancel,
+            |plane, r, row| {
+                let r_rel = (r - y0) as usize;
+                if plane < 4 {
+                    let base = r_rel * w_usize * 4 + plane;
+                    write_samples_u8(
+                        row,
+                        x0 as usize,
+                        w_usize,
+                        depth,
+                        &mut cmyk[base..],
+                        4,
+                    )
+                } else {
+                    write_samples_u8(
+                        row,
+                        x0 as usize,
+                        w_usize,
+                        depth,
+                        &mut alpha[r_rel * w_usize..],
+                        1,
+                    )
+                }
+            },
+        )?;
+        if cancel() {
+            return Err("已取消".into());
+        }
+        crate::color_mgmt::psd_stored_cmyk_to_rgba(
+            cmyk,
+            out,
+            pixels,
+            self.icc_profile.as_deref(),
+        )?;
+        if self.merged_alpha {
+            for (px, a) in out.chunks_exact_mut(4).zip(alpha.into_iter()) {
+                px[3] = a;
+            }
+        }
+        Ok(())
+    }
+
     fn decode_rgba_or_cmyk_band(
         &mut self,
         x0: u32,
@@ -701,33 +832,7 @@ impl PsdRowReader {
         cancel: &dyn Fn() -> bool,
     ) -> Result<RgbaImage, String> {
         if self.color_mode == 4 {
-            let cmyk = self.decode_region_cmyk_cancellable(x0, y0, w, h, cancel)?;
-            let n = (w as usize) * (h as usize);
-            let mut raw = vec![0u8; n * 4];
-            crate::color_mgmt::psd_stored_cmyk_to_rgba(
-                &cmyk,
-                &mut raw,
-                n,
-                self.icc_profile.as_deref(),
-            )?;
-            if self.merged_alpha {
-                self.check_rect(x0, y0, w, h)?;
-                let mut alpha = vec![0u8; n];
-                self.decode_planes_into(
-                    &[(usize::from(self.color_channels), 0)],
-                    x0,
-                    y0,
-                    w,
-                    h,
-                    &mut alpha,
-                    1,
-                    cancel,
-                )?;
-                for (px, a) in raw.chunks_exact_mut(4).zip(alpha.into_iter()) {
-                    px[3] = a;
-                }
-            }
-            RgbaImage::from_raw(w, h, raw).ok_or_else(|| "CMYK 底图输出尺寸不匹配".into())
+            self.decode_region_cmyk_rgba_cancellable(x0, y0, w, h, cancel)
         } else {
             self.decode_region_rgba_cancellable(x0, y0, w, h, cancel)
         }
@@ -765,6 +870,25 @@ impl PsdRowReader {
         let sy_bounds: Vec<u32> = (0..=out_h)
             .map(|oy| (u64::from(oy) * u64::from(self.height) / u64::from(out_h)) as u32)
             .collect();
+
+        if let CompressionMode::Zip {
+            offset,
+            length,
+            prediction,
+        } = self.mode
+        {
+            return self.decode_zip_fit_streaming(
+                offset,
+                length,
+                prediction,
+                out_w,
+                out_h,
+                &col_bounds,
+                &sy_bounds,
+                out,
+                &is_wanted,
+            );
+        }
 
         // 按源行分块，每块最多 ~32MB 解压后像素；每块读取一次，覆盖其区间内所有输出行
         let rows_per_band = ((32 * 1024 * 1024) / (self.width as usize * 4)).clamp(1, 512) as u32;
@@ -843,15 +967,6 @@ impl PsdRowReader {
         RgbaImage::from_raw(out_w, out_h, out).ok_or_else(|| "fit 图像缓冲不匹配".to_string())
     }
 
-    /// `decode_fit_rgba` 的别名，便于需要 `decode_scaled` 命名的调用方使用。
-    pub fn decode_scaled(
-        &mut self,
-        max_edge: u32,
-        is_wanted: impl Fn() -> bool,
-    ) -> Result<RgbaImage, String> {
-        self.decode_fit_rgba(max_edge, is_wanted)
-    }
-
     fn check_rect(&self, x0: u32, y0: u32, w: u32, h: u32) -> Result<(), String> {
         if w == 0 || h == 0 {
             return Err("解码区域宽高必须大于 0".into());
@@ -872,15 +987,8 @@ impl PsdRowReader {
 
     fn band_row_count(&self, band_y: u32, end_y: u32, plane_count: usize) -> u32 {
         let rb = self.row_bytes.max(1);
-        let cache_planes = match self.mode {
-            CompressionMode::Zip { .. } => self.channels as usize,
-            _ => plane_count.max(1),
-        };
-        let max_bytes = match self.mode {
-            CompressionMode::Zip { .. } => 16 * 1024 * 1024u64,
-            _ => MAX_IO_BAND_BYTES,
-        };
-        let by_mem = (max_bytes / (cache_planes as u64 * rb as u64)).max(1) as u32;
+        let by_mem =
+            (MAX_IO_BAND_BYTES / (plane_count.max(1) as u64 * rb as u64)).max(1) as u32;
         by_mem.min(512).min(end_y - band_y).max(1)
     }
 
@@ -904,11 +1012,34 @@ impl PsdRowReader {
                 return Err(format!("PSD 通道索引越界：plane={plane}"));
             }
         }
-        if !matches!(self.mode, CompressionMode::Zip { .. }) {
-            let required_rows = self.channels as usize * self.height as usize + 1;
-            if self.row_offsets.len() < required_rows {
-                return Err("PSD 行偏移表不完整".into());
-            }
+
+        if matches!(self.mode, CompressionMode::Zip { .. }) {
+            let depth = self.depth;
+            let w_usize = w as usize;
+            let mut plane_list: Vec<usize> = targets.iter().map(|&(p, _)| p).collect();
+            plane_list.sort_unstable();
+            plane_list.dedup();
+            return self.stream_zip_rows(y0, y0 + h, &plane_list, cancel, |plane, r, row| {
+                let dst_off = targets
+                    .iter()
+                    .find(|&&(p, _)| p == plane)
+                    .map(|&(_, off)| off)
+                    .unwrap_or(0);
+                let out_base = ((r - y0) as usize) * w_usize * dst_stride + dst_off;
+                write_samples_u8(
+                    row,
+                    x0 as usize,
+                    w_usize,
+                    depth,
+                    &mut dst[out_base..],
+                    dst_stride,
+                )
+            });
+        }
+
+        let required_rows = self.channels as usize * self.height as usize + 1;
+        if self.row_offsets.len() < required_rows {
+            return Err("PSD 行偏移表不完整".into());
         }
 
         let mut band_y = y0;
@@ -918,112 +1049,81 @@ impl PsdRowReader {
                 return Err("已取消".into());
             }
             let band_end_y = band_y + self.band_row_count(band_y, end_y, targets.len());
-            match self.mode {
-                CompressionMode::Zip {
-                    offset,
-                    length,
-                    prediction,
-                } => {
-                    self.read_zip_band(offset, length, band_y, band_end_y, prediction, cancel)?;
-                    if let Some(cache) = &self.zip_cache {
-                        let rows = (band_end_y - band_y) as usize;
-                        for &(plane, dst_off) in targets {
-                            for r in 0..rows {
-                                let src_start = (plane * rows + r) * self.row_bytes;
-                                let row = &cache.data[src_start..src_start + self.row_bytes];
-                                let out_base =
-                                    (r + (band_y - y0) as usize) * (w as usize) * dst_stride
-                                        + dst_off;
-                                write_samples_u8(
-                                    row,
-                                    x0 as usize,
-                                    w as usize,
-                                    self.depth,
-                                    &mut dst[out_base..],
-                                    dst_stride,
-                                )?;
-                            }
-                        }
-                    }
+            let is_rle = matches!(self.mode, CompressionMode::Rle);
+            let h_usize = self.height as usize;
+            for &(plane, dst_off) in targets {
+                if cancel() {
+                    return Err("已取消".into());
                 }
-                mode => {
-                    let is_rle = matches!(mode, CompressionMode::Rle);
-                    let h_usize = self.height as usize;
-                    for &(plane, dst_off) in targets {
-                        if cancel() {
-                            return Err("已取消".into());
-                        }
-                        let first_row = plane * h_usize + band_y as usize;
-                        let band_start_off = *self
-                            .row_offsets
-                            .get(first_row)
-                            .ok_or_else(|| "PSD 行偏移越界".to_string())?;
-                        let last_row = plane * h_usize + band_end_y as usize;
-                        let band_end_off = *self
-                            .row_offsets
-                            .get(last_row)
-                            .ok_or_else(|| "PSD 行偏移越界".to_string())?;
-                        if band_end_off < band_start_off {
-                            return Err("PSD 行偏移逆序".into());
-                        }
-                        let compressed_len = usize::try_from(band_end_off - band_start_off)
-                            .map_err(|_| "行段字节长度溢出".to_string())?;
-                        if compressed_len as u64 > MAX_IO_BAND_BYTES.saturating_mul(4) {
-                            return Err("PSD 单行段压缩数据过大".into());
-                        }
-                        self.read_buf.resize(compressed_len, 0);
-                        self.file
-                            .seek(SeekFrom::Start(band_start_off))
-                            .map_err(|e| format!("Seek 通道 {plane} 行 {band_y} 失败：{e}"))?;
-                        self.file
-                            .read_exact(&mut self.read_buf[..compressed_len])
-                            .map_err(|e| format!("读取通道 {plane} 行段失败：{e}"))?;
+                let first_row = plane * h_usize + band_y as usize;
+                let band_start_off = *self
+                    .row_offsets
+                    .get(first_row)
+                    .ok_or_else(|| "PSD 行偏移越界".to_string())?;
+                let last_row = plane * h_usize + band_end_y as usize;
+                let band_end_off = *self
+                    .row_offsets
+                    .get(last_row)
+                    .ok_or_else(|| "PSD 行偏移越界".to_string())?;
+                if band_end_off < band_start_off {
+                    return Err("PSD 行偏移逆序".into());
+                }
+                let compressed_len = usize::try_from(band_end_off - band_start_off)
+                    .map_err(|_| "行段字节长度溢出".to_string())?;
+                if compressed_len as u64 > MAX_IO_BAND_BYTES.saturating_mul(4) {
+                    return Err("PSD 单行段压缩数据过大".into());
+                }
+                self.read_buf.resize(compressed_len, 0);
+                self.file
+                    .seek(SeekFrom::Start(band_start_off))
+                    .map_err(|e| format!("Seek 通道 {plane} 行 {band_y} 失败：{e}"))?;
+                self.file
+                    .read_exact(&mut self.read_buf[..compressed_len])
+                    .map_err(|e| format!("读取通道 {plane} 行段失败：{e}"))?;
 
-                        let mut rel = 0usize;
-                        for r in band_y..band_end_y {
-                            let abs_row = plane * h_usize + r as usize;
-                            let row_start = *self
-                                .row_offsets
-                                .get(abs_row)
-                                .ok_or_else(|| "PSD 行偏移越界".to_string())?;
-                            let row_end = *self
-                                .row_offsets
-                                .get(abs_row + 1)
-                                .ok_or_else(|| "PSD 行偏移越界".to_string())?;
-                            let row_len = usize::try_from(row_end.saturating_sub(row_start))
-                                .map_err(|_| "行字节长度溢出".to_string())?;
-                            let next_rel = rel
-                                .checked_add(row_len)
-                                .ok_or_else(|| "行段偏移溢出".to_string())?;
-                            let row_src = self
-                                .read_buf
-                                .get(rel..next_rel)
-                                .ok_or_else(|| "行段数据越界".to_string())?;
-                            rel = next_rel;
+                let mut rel = 0usize;
+                for r in band_y..band_end_y {
+                    let abs_row = plane * h_usize + r as usize;
+                    let row_start = *self
+                        .row_offsets
+                        .get(abs_row)
+                        .ok_or_else(|| "PSD 行偏移越界".to_string())?;
+                    let row_end = *self
+                        .row_offsets
+                        .get(abs_row + 1)
+                        .ok_or_else(|| "PSD 行偏移越界".to_string())?;
+                    let row_len = usize::try_from(row_end.saturating_sub(row_start))
+                        .map_err(|_| "行字节长度溢出".to_string())?;
+                    let next_rel = rel
+                        .checked_add(row_len)
+                        .ok_or_else(|| "行段偏移溢出".to_string())?;
+                    let row_src = self
+                        .read_buf
+                        .get(rel..next_rel)
+                        .ok_or_else(|| "行段数据越界".to_string())?;
+                    rel = next_rel;
 
-                            let samples: &[u8] = if is_rle {
-                                self.row_buf.resize(self.row_bytes, 0);
-                                unpackbits(row_src, &mut self.row_buf)?;
-                                self.row_buf.as_slice()
-                            } else {
-                                if row_len != self.row_bytes {
-                                    return Err("Raw 行长与预期不一致".into());
-                                }
-                                row_src
-                            };
-
-                            let out_base =
-                                ((r - y0) as usize) * (w as usize) * dst_stride + dst_off;
-                            write_samples_u8(
-                                samples,
-                                x0 as usize,
-                                w as usize,
-                                self.depth,
-                                &mut dst[out_base..],
-                                dst_stride,
-                            )?;
+                    let samples: &[u8] = if is_rle {
+                        self.row_buf.resize(self.row_bytes, 0);
+                        unpackbits(row_src, &mut self.row_buf)?;
+                        self.row_buf.as_slice()
+                    } else {
+                        if row_len != self.row_bytes {
+                            return Err("Raw 行长与预期不一致".into());
                         }
-                    }
+                        row_src
+                    };
+
+                    let out_base =
+                        ((r - y0) as usize) * (w as usize) * dst_stride + dst_off;
+                    write_samples_u8(
+                        samples,
+                        x0 as usize,
+                        w as usize,
+                        self.depth,
+                        &mut dst[out_base..],
+                        dst_stride,
+                    )?;
                 }
             }
             band_y = band_end_y;
@@ -1031,147 +1131,368 @@ impl PsdRowReader {
         Ok(())
     }
 
-    fn read_zip_band(
+    fn reset_zip_cursor(&mut self, offset: u64, length: u64, prediction: bool) {
+        self.zip_cursor = Some(ZipCursor {
+            offset,
+            length,
+            prediction,
+            decomp: flate2::Decompress::new(true),
+            input: vec![0u8; 64 * 1024],
+            in_base: 0,
+            in_filled: 0,
+            stream_read: 0,
+            cur_plane: 0,
+            cur_row: 0,
+            cur_filled: 0,
+            chunk_len: 0,
+            chunk_pos: 0,
+            chunk_buf: vec![0u8; 256 * 1024],
+        });
+    }
+
+    fn stream_zip_rows<F>(
         &mut self,
-        offset: u64,
-        length: u64,
-        band_y: u32,
-        band_end_y: u32,
-        prediction: bool,
+        y0: u32,
+        y_end: u32,
+        planes: &[usize],
         cancel: &dyn Fn() -> bool,
-    ) -> Result<(), String> {
-        if let Some(cache) = &self.zip_cache {
-            if cache.y0 == band_y && cache.y1 == band_end_y && cache.offset == offset {
-                return Ok(());
-            }
+        mut visit: F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(usize, u32, &[u8]) -> Result<(), String>,
+    {
+        if y_end <= y0 || planes.is_empty() {
+            return Ok(());
         }
-        let rows = (band_end_y - band_y) as usize;
+        let CompressionMode::Zip {
+            offset,
+            length,
+            prediction,
+        } = self.mode
+        else {
+            return Err("内部错误：非 ZIP 流调用 stream_zip_rows".into());
+        };
         let rb = self.row_bytes;
         let h_usize = self.height as usize;
-        let channels = self.channels as usize;
-        let cache_bytes = channels
-            .checked_mul(rows)
-            .and_then(|v| v.checked_mul(rb))
-            .ok_or_else(|| "ZIP 行缓存大小溢出".to_string())?;
-        let mut cache_data = Vec::new();
-        cache_data
-            .try_reserve_exact(cache_bytes)
-            .map_err(|_| "ZIP 行缓存分配失败".to_string())?;
-        cache_data.resize(cache_bytes, 0);
-
-        let plane_target = |p: usize| -> (u64, u64) {
-            let start = (p * h_usize + band_y as usize) as u64 * rb as u64;
-            let end = (p * h_usize + band_end_y as usize) as u64 * rb as u64;
-            (start, end)
-        };
-        let total_needed =
-            ((channels as u64 - 1) * h_usize as u64 + band_end_y as u64) * (rb as u64);
-        let min_needed = u64::from(band_y) * rb as u64;
-
-        let continue_stream = self
-            .zip_stream
-            .as_ref()
-            .is_some_and(|zs| zs.stream_pos <= min_needed);
-        if !continue_stream || self.zip_stream.is_none() {
-            self.file
-                .seek(SeekFrom::Start(offset))
-                .map_err(|e| format!("Seek ZIP 流失败：{e}"))?;
-            self.zip_stream = Some(ZipStream {
-                decomp: flate2::Decompress::new(true),
-                input: vec![0u8; 64 * 1024],
-                input_base: 0,
-                input_filled: 0,
-                stream_read: 0,
-                out_buf: vec![0u8; 256 * 1024],
-                stream_pos: 0,
-            });
+        let depth = self.depth;
+        let mut sorted_planes = planes.to_vec();
+        sorted_planes.sort_unstable();
+        sorted_planes.dedup();
+        if sorted_planes.last().copied().unwrap_or(0) >= self.channels as usize {
+            return Err("ZIP 平面索引越界".into());
         }
-        let mut zs = self.zip_stream.take().unwrap();
+        let first_want_plane = sorted_planes[0];
+        let min_wanted_global_row =
+            first_want_plane as u64 * h_usize as u64 + u64::from(y0);
+        // 游标当前行（尚未开始组装或组装了一半的行）在全局流中的位置；
+        // 只有游标尚未越过本次请求的最早目标行，才能续传而不漏掉任何目标平面。
+        let can_resume = self.zip_cursor.as_ref().is_some_and(|c| {
+            c.offset == offset
+                && c.length == length
+                && c.prediction == prediction
+                && (c.cur_plane as u64 * h_usize as u64 + u64::from(c.cur_row))
+                    <= min_wanted_global_row
+        });
+        if !can_resume {
+            self.reset_zip_cursor(offset, length, prediction);
+        }
+
+        let mut remaining = sorted_planes.len() * (y_end - y0) as usize;
+        let mut cur = self.zip_cursor.take().ok_or("ZIP 游标缺失")?;
+        let mut line_buf = std::mem::take(&mut self.row_buf);
+        if line_buf.len() != rb {
+            line_buf.resize(rb, 0);
+        }
 
         let result = (|| -> Result<(), String> {
-            loop {
+            while remaining > 0 {
                 if cancel() {
                     return Err("已取消".into());
                 }
-                if zs.stream_pos >= total_needed {
-                    break;
-                }
-                let in_pos = (zs.decomp.total_in().saturating_sub(zs.input_base)) as usize;
-                if in_pos >= zs.input_filled {
-                    if zs.stream_read >= length {
-                        return Err("PSD ZIP 合并图流提前结束".into());
+                if cur.chunk_pos >= cur.chunk_len {
+                    let initial_start =
+                        (cur.decomp.total_in().saturating_sub(cur.in_base)) as usize;
+                    let need_refill = initial_start >= cur.in_filled;
+                    if need_refill {
+                        if cur.stream_read >= cur.length {
+                            return Err("PSD ZIP 合并图流提前结束".into());
+                        }
+                        let want = ((cur.length - cur.stream_read)
+                            .min(cur.input.len() as u64)) as usize;
+                        self.file
+                            .seek(SeekFrom::Start(cur.offset + cur.stream_read))
+                            .map_err(|e| format!("Seek ZIP 流失败：{e}"))?;
+                        self.file
+                            .read_exact(&mut cur.input[..want])
+                            .map_err(|e| format!("读取 ZIP 合并图数据失败：{e}"))?;
+                        cur.stream_read += want as u64;
+                        cur.in_base = cur.decomp.total_in();
+                        cur.in_filled = want;
                     }
-                    let want = ((length - zs.stream_read).min(zs.input.len() as u64)) as usize;
-                    self.file
-                        .seek(SeekFrom::Start(offset + zs.stream_read))
-                        .map_err(|e| format!("Seek ZIP 流失败：{e}"))?;
-                    self.file
-                        .read_exact(&mut zs.input[..want])
-                        .map_err(|e| format!("读取 ZIP 合并图数据失败：{e}"))?;
-                    zs.stream_read += want as u64;
-                    zs.input_base = zs.decomp.total_in();
-                    zs.input_filled = want;
+
+                    let start_idx =
+                        (cur.decomp.total_in().saturating_sub(cur.in_base)) as usize;
+                    let before_in = cur.decomp.total_in();
+                    let before_out = cur.decomp.total_out();
+                    let out_cap = cur.chunk_buf.len();
+                    let status = cur
+                        .decomp
+                        .decompress(
+                            &cur.input[start_idx.min(cur.in_filled)..cur.in_filled],
+                            &mut cur.chunk_buf[..out_cap],
+                            flate2::FlushDecompress::None,
+                        )
+                        .map_err(|e| format!("PSD ZIP 解压失败：{e}"))?;
+                    let produced =
+                        (cur.decomp.total_out().saturating_sub(before_out)) as usize;
+                    #[cfg(test)]
+                    {
+                        self.zip_inflated_bytes += produced;
+                    }
+                    cur.chunk_len = produced;
+                    cur.chunk_pos = 0;
+
+                    if produced == 0 {
+                        if status == flate2::Status::StreamEnd {
+                            return Err("PSD ZIP 合并图解压字节数不足".into());
+                        }
+                        if before_in == cur.decomp.total_in() {
+                            return Err("PSD ZIP 解压停滞".into());
+                        }
+                        continue;
+                    }
                 }
-                let start_idx = (zs.decomp.total_in().saturating_sub(zs.input_base)) as usize;
-                let before_in = zs.decomp.total_in();
-                let before_out = zs.decomp.total_out();
-                let status = zs
-                    .decomp
-                    .decompress(
-                        &zs.input[start_idx..zs.input_filled],
-                        &mut zs.out_buf,
-                        flate2::FlushDecompress::None,
-                    )
-                    .map_err(|e| format!("PSD ZIP 解压失败：{e}"))?;
-                let produced = (zs.decomp.total_out().saturating_sub(before_out)) as usize;
-                if produced > 0 {
-                    let chunk_start = zs.stream_pos;
-                    let chunk_end = chunk_start + produced as u64;
-                    for p in 0..channels {
-                        let (t0, t1) = plane_target(p);
-                        let ov0 = chunk_start.max(t0);
-                        let ov1 = chunk_end.min(t1);
-                        if ov0 < ov1 {
-                            let dst_start = p * rows * rb + (ov0 - t0) as usize;
-                            let n = (ov1 - ov0) as usize;
-                            let src_start = (ov0 - chunk_start) as usize;
-                            cache_data[dst_start..dst_start + n]
-                                .copy_from_slice(&zs.out_buf[src_start..src_start + n]);
+
+                let produced = cur.chunk_len;
+                while cur.chunk_pos < produced {
+                    if cur.cur_plane >= self.channels as usize {
+                        return Err("PSD ZIP 合并图解压数据超出预期".into());
+                    }
+                    let need = rb - cur.cur_filled;
+                    let avail = produced - cur.chunk_pos;
+                    let take = need.min(avail);
+                    let dst_start = cur.cur_filled;
+                    line_buf[dst_start..dst_start + take].copy_from_slice(
+                        &cur.chunk_buf[cur.chunk_pos..cur.chunk_pos + take],
+                    );
+                    cur.cur_filled += take;
+                    cur.chunk_pos += take;
+                    if cur.cur_filled == rb {
+                        let done_plane = cur.cur_plane;
+                        let done_row = cur.cur_row;
+                        if prediction {
+                            unpredict_row(&mut line_buf, self.width as usize, depth)?;
+                        }
+                        if sorted_planes.binary_search(&done_plane).is_ok()
+                            && done_row >= y0
+                            && done_row < y_end
+                        {
+                            visit(done_plane, done_row, &line_buf)?;
+                            remaining -= 1;
+                        }
+                        cur.cur_filled = 0;
+                        cur.cur_row += 1;
+                        if cur.cur_row >= self.height {
+                            cur.cur_row = 0;
+                            cur.cur_plane += 1;
+                        }
+                        if remaining == 0 {
+                            break;
                         }
                     }
-                    zs.stream_pos = chunk_end;
-                }
-                if status == flate2::Status::StreamEnd {
-                    if zs.stream_pos < total_needed {
-                        return Err("PSD ZIP 合并图解压字节数不足".into());
-                    }
-                    break;
-                }
-                if before_in == zs.decomp.total_in() && produced == 0 {
-                    if start_idx < zs.input_filled || zs.stream_pos >= total_needed {
-                        return Err("PSD ZIP 解压停滞".into());
-                    }
-                }
-            }
-
-            if prediction {
-                let w_px = self.width as usize;
-                for row in cache_data.chunks_exact_mut(rb) {
-                    unpredict_row(row, w_px, self.depth)?;
                 }
             }
             Ok(())
         })();
-        self.zip_stream = Some(zs);
-        result?;
 
-        self.zip_cache = Some(ZipBandCache {
-            y0: band_y,
-            y1: band_end_y,
-            offset,
-            data: cache_data,
-        });
-        Ok(())
+        self.row_buf = line_buf;
+        self.zip_cursor = Some(cur);
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decode_zip_fit_streaming(
+        &mut self,
+        offset: u64,
+        length: u64,
+        prediction: bool,
+        out_w: u32,
+        out_h: u32,
+        col_bounds: &[usize],
+        sy_bounds: &[u32],
+        mut out: Vec<u8>,
+        is_wanted: &dyn Fn() -> bool,
+    ) -> Result<RgbaImage, String> {
+        let depth = self.depth;
+        let color_channels = self.color_channels;
+        let merged_alpha = self.merged_alpha;
+        let mode = self.color_mode;
+        let w_usize = self.width as usize;
+
+        let (targets, is_cmyk): (Vec<(usize, usize)>, bool) = if mode == 4 {
+            let mut t = vec![(0, 0), (1, 1), (2, 2), (3, 3)];
+            if merged_alpha {
+                t.push((usize::from(color_channels), 4));
+            }
+            (t, true)
+        } else {
+            let mut t = match mode {
+                0 | 1 | 2 | 8 => vec![(0usize, 0usize)],
+                _ => (0..3usize).map(|k| (k, k)).collect(),
+            };
+            if merged_alpha {
+                t.push((usize::from(color_channels), 3));
+            }
+            (t, false)
+        };
+
+        let mut alpha_tmp = if is_cmyk && merged_alpha {
+            Some(vec![255u8; out_w as usize * out_h as usize])
+        } else {
+            None
+        };
+        let n_channels = targets.len();
+        let mut acc = vec![0u64; n_channels * out_w as usize];
+        let mut cur_oy = vec![0usize; n_channels];
+
+        let _ = (offset, length, prediction);
+        let plane_indices: Vec<usize> = targets.iter().map(|&(p, _)| p).collect();
+        self.stream_zip_rows(
+            0,
+            self.height,
+            &plane_indices,
+            &|| !is_wanted(),
+            |plane_idx_src, r, row| {
+                let Some(channel_slot) = targets
+                    .iter()
+                    .position(|&(p, _)| p == plane_idx_src)
+                else {
+                    return Ok(());
+                };
+                let dst_off = targets[channel_slot].1;
+                if !is_wanted() {
+                    return Err("fit 解码被取消".into());
+                }
+                let sample_at = |x: usize| -> u64 {
+                    match depth {
+                        1 => {
+                            let bit = (row[x / 8] >> (7 - (x % 8))) & 1;
+                            if bit == 1 { 0 } else { 255 }
+                        }
+                        8 => u64::from(row[x]),
+                        16 => {
+                            let hi = row[2 * x];
+                            let lo = row[2 * x + 1];
+                            u64::from(
+                                ((u32::from(u16::from_be_bytes([hi, lo])) * 255 + 32767) / 65535)
+                                    as u8,
+                            )
+                        }
+                        _ => 255,
+                    }
+                };
+                let mut oy = cur_oy[channel_slot];
+                while oy + 1 < out_h as usize && r >= sy_bounds[oy + 1] {
+                    oy += 1;
+                }
+                cur_oy[channel_slot] = oy;
+
+                for ox in 0..out_w as usize {
+                    let sx0 = col_bounds[ox];
+                    let sx1 = col_bounds[ox + 1].max(sx0 + 1).min(w_usize);
+                    let mut sum = 0u64;
+                    for sx in sx0..sx1 {
+                        sum += sample_at(sx);
+                    }
+                    acc[channel_slot * out_w as usize + ox] += sum;
+                }
+
+                while oy < out_h as usize && sy_bounds[oy + 1] <= r + 1 {
+                    let n_rows = u64::from((sy_bounds[oy + 1] - sy_bounds[oy]).max(1));
+                    if let Some(a) = alpha_tmp.as_mut().filter(|_| dst_off == 4) {
+                        for ox in 0..out_w as usize {
+                            let sx0 = col_bounds[ox];
+                            let sx1 = col_bounds[ox + 1].max(sx0 + 1).min(w_usize);
+                            let n = n_rows * (sx1 - sx0) as u64;
+                            a[oy * out_w as usize + ox] =
+                                ((acc[channel_slot * out_w as usize + ox] + n / 2) / n) as u8;
+                        }
+                    } else {
+                        for ox in 0..out_w as usize {
+                            let sx0 = col_bounds[ox];
+                            let sx1 = col_bounds[ox + 1].max(sx0 + 1).min(w_usize);
+                            let n = n_rows * (sx1 - sx0) as u64;
+                            out[(oy * out_w as usize + ox) * 4 + dst_off] =
+                                ((acc[channel_slot * out_w as usize + ox] + n / 2) / n) as u8;
+                        }
+                    }
+                    for ox in 0..out_w as usize {
+                        acc[channel_slot * out_w as usize + ox] = 0;
+                    }
+                    oy += 1;
+
+                }
+                cur_oy[channel_slot] = oy;
+                Ok(())
+            },
+        )?;
+
+        if is_cmyk {
+            let n = (out_w as usize) * (out_h as usize);
+            let mut rgba = vec![255u8; n * 4];
+            crate::color_mgmt::psd_stored_cmyk_to_rgba(
+                &out,
+                &mut rgba,
+                n,
+                self.icc_profile.as_deref(),
+            )?;
+            if let Some(a) = &alpha_tmp {
+                for (px, &av) in rgba.chunks_exact_mut(4).zip(a.iter()) {
+                    px[3] = av;
+                }
+            }
+            return RgbaImage::from_raw(out_w, out_h, rgba)
+                .ok_or_else(|| "fit 图像缓冲不匹配".to_string());
+        }
+
+        for px in out.chunks_exact_mut(4) {
+            match mode {
+                0 | 1 | 8 | 2 => {
+                    px[1] = px[0];
+                    px[2] = px[0];
+                    if mode == 2 {
+                        let idx = usize::from(px[0]);
+                        px[0] = self.palette[idx];
+                        px[1] = self.palette[256 + idx];
+                        px[2] = self.palette[512 + idx];
+                    }
+                }
+                3 => {
+                    if merged_alpha {
+                        let a = u32::from(px[3]);
+                        for ch in px.iter_mut().take(3) {
+                            if a == 0 {
+                                *ch = 0;
+                            } else {
+                                let straight =
+                                    ((u32::from(*ch) + a).saturating_sub(255) * 255 + a / 2)
+                                        .checked_div(a)
+                                        .unwrap_or(0);
+                                *ch = straight.min(255) as u8;
+                            }
+                        }
+                    }
+                }
+                9 => {
+                    let (rr, gg, bb) = lab_to_srgb_u8(px[0], px[1], px[2]);
+                    px[0] = rr;
+                    px[1] = gg;
+                    px[2] = bb;
+                }
+                _ => {}
+            }
+        }
+        RgbaImage::from_raw(out_w, out_h, out).ok_or_else(|| "fit 图像缓冲不匹配".to_string())
     }
 }
 
@@ -1348,167 +1669,11 @@ fn be_u16(b: &[u8]) -> u16 {
     u16::from_be_bytes([b[0], b[1]])
 }
 
-fn be_i16(b: &[u8]) -> i16 {
-    i16::from_be_bytes([b[0], b[1]])
-}
+/// 只读取 PSD/PSB 头部与图像资源中的基础元数据；跳过图层记录、通道数据与 ICC 内容分配。
+pub fn read_psd_meta(path: &Path) -> Result<crate::decode::FileMeta, String> {
+    use crate::decode::{FileMeta, color_mode_name};
+    use rust_motion_psd::ColorMode;
 
-fn be_i32(b: &[u8]) -> i32 {
-    i32::from_be_bytes([b[0], b[1], b[2], b[3]])
-}
-
-fn read_u32_r<R: Read>(r: &mut R) -> Result<u32, String> {
-    let mut b = [0u8; 4];
-    r.read_exact(&mut b).map_err(|e| e.to_string())?;
-    Ok(be_u32(&b))
-}
-
-fn read_u64_r<R: Read>(r: &mut R) -> Result<u64, String> {
-    let mut b = [0u8; 8];
-    r.read_exact(&mut b).map_err(|e| e.to_string())?;
-    Ok(u64::from_be_bytes(b))
-}
-
-fn read_len_r<R: Read>(r: &mut R, sz: u64) -> Result<u64, String> {
-    if sz == 8 {
-        read_u64_r(r)
-    } else {
-        read_u32_r(r).map(u64::from)
-    }
-}
-
-struct Rec {
-    idx: usize,
-    name: String,
-    section: u32,
-    visible: bool,
-    opacity: u8,
-    has_pixels: bool,
-}
-
-/// 把自底向上存储的图层记录（lsct：0 普通层，1 展开组，2 收起组，3 组底分隔符）还原成组树，
-/// 再按 Photoshop 面板顺序（顶层在前）展开为扁平列表，组节点本身也会出现在列表中。
-/// 返回 `(真实像素图层数, 扁平条目列表)`；像素图层的 `visible` 已叠加祖先组的可见性。
-fn flatten_psd_layer_recs(recs: &[Rec]) -> (usize, Vec<crate::decode::PsdLayerInfo>) {
-    let real_layers = recs
-        .iter()
-        .filter(|r| r.section == 0 && r.has_pixels)
-        .count();
-
-    struct Node {
-        rec_idx: Option<usize>,
-        children: Vec<usize>,
-    }
-    let mut arena: Vec<Node> = vec![Node {
-        rec_idx: None,
-        children: Vec::new(),
-    }];
-    // 栈里存的是“正在收集子节点的容器”下标：分隔符(3)开新容器，文件夹(1/2)关闭容器并包成组节点。
-    let mut st: Vec<usize> = vec![0];
-    for (i, r) in recs.iter().enumerate() {
-        match r.section {
-            3 => {
-                let fi = arena.len();
-                arena.push(Node {
-                    rec_idx: None,
-                    children: Vec::new(),
-                });
-                st.push(fi);
-            }
-            1 | 2 => {
-                let children = if st.len() > 1 {
-                    if let Some(fi) = st.pop() {
-                        std::mem::take(&mut arena[fi].children)
-                    } else {
-                        Vec::new()
-                    }
-                } else {
-                    Vec::new()
-                };
-                let gi = arena.len();
-                arena.push(Node {
-                    rec_idx: Some(i),
-                    children,
-                });
-                let parent = st.last().copied().unwrap_or(0);
-                arena[parent].children.push(gi);
-            }
-            _ => {
-                let ni = arena.len();
-                arena.push(Node {
-                    rec_idx: Some(i),
-                    children: Vec::new(),
-                });
-                let parent = st.last().copied().unwrap_or(0);
-                arena[parent].children.push(ni);
-            }
-        }
-    }
-    while st.len() > 1 {
-        if let Some(fi) = st.pop() {
-            let ch = std::mem::take(&mut arena[fi].children);
-            if let Some(&parent) = st.last() {
-                arena[parent].children.extend(ch);
-            }
-        }
-    }
-
-    let mut out = Vec::new();
-    fn walk(
-        arena: &[Node],
-        ni: usize,
-        depth: usize,
-        parent_visible: bool,
-        recs: &[Rec],
-        out: &mut Vec<crate::decode::PsdLayerInfo>,
-    ) {
-        if depth >= 64 {
-            return;
-        }
-        for &ci in arena[ni].children.iter().rev() {
-            let Some(ri) = arena[ci].rec_idx else {
-                continue;
-            };
-            let r = &recs[ri];
-            if r.section == 1 || r.section == 2 {
-                let eff_vis = parent_visible && r.visible;
-                let start = out.len();
-                walk(arena, ci, depth + 1, eff_vis, recs, out);
-                if out.len() > start {
-                    out.insert(
-                        start,
-                        crate::decode::PsdLayerInfo {
-                            index: r.idx,
-                            name: r.name.clone(),
-                            depth,
-                            visible: eff_vis,
-                            opacity: r.opacity,
-                            is_group: true,
-                            collapsed_by_default: r.section == 2,
-                        },
-                    );
-                }
-            } else if r.section == 0 && r.has_pixels {
-                out.push(crate::decode::PsdLayerInfo {
-                    index: r.idx,
-                    name: r.name.clone(),
-                    depth,
-                    visible: parent_visible && r.visible,
-                    opacity: r.opacity,
-                    is_group: false,
-                    collapsed_by_default: false,
-                });
-            }
-        }
-    }
-    walk(&arena, 0, 0, true, recs, &mut out);
-    (real_layers, out)
-}
-
-/// 只读取 PSD/PSB 的文件头元数据与图层目录（跳过所有通道像素数据），供 UI 图层列表与信息栏使用。
-pub fn read_psd_meta_and_layers(
-    path: &Path,
-) -> Result<(crate::decode::FileMeta, Vec<crate::decode::PsdLayerInfo>), String> {
-    use crate::decode::FileMeta;
     let mut file = File::open(path).map_err(|e| format!("无法打开 PSD：{e}"))?;
     let file_size = file
         .metadata()
@@ -1518,273 +1683,259 @@ pub fn read_psd_meta_and_layers(
     if &header[..4] != b"8BPS" {
         return Err("PSD 签名无效".into());
     }
-    let version = be_u16(&header[4..6]);
+    let version = u16::from_be_bytes([header[4], header[5]]);
     let len_size = match version {
         1 => 4u64,
         2 => 8u64,
         _ => return Err("PSD 版本不支持".into()),
     };
+    let max_dimension = if version == 2 { 300_000 } else { 30_000 };
     let channels = be_u16(&header[12..14]);
     let height = be_u32(&header[14..18]);
     let width = be_u32(&header[18..22]);
     let depth = be_u16(&header[22..24]);
     let mode_u16 = be_u16(&header[24..26]);
-    let color_mode = rust_motion_psd::ColorMode::from_u16(mode_u16);
+    if width == 0 || height == 0 || width > max_dimension || height > max_dimension {
+        return Err("PSD 尺寸超出范围".into());
+    }
+    if !(1..=56).contains(&channels) || !matches!(depth, 1 | 8 | 16 | 32) {
+        return Err("PSD 通道数或位深无效".into());
+    }
 
-    let cmd_len = u64::from(read_u32_r(&mut file)?);
-    file.seek(SeekFrom::Start(26 + 4 + cmd_len))
-        .map_err(|e| e.to_string())?;
+    let cmd_pos = file.stream_position().map_err(|e| e.to_string())?;
+    let cmd_len = u64::from(u32::from_be_bytes(
+        read_array::<4, _>(&mut file).map_err(|e| format!("读取色彩数据长度失败：{e}"))?,
+    ));
+    let cmd_end = cmd_pos
+        .checked_add(4 + cmd_len)
+        .ok_or_else(|| "色彩数据区偏移溢出".to_string())?;
+    if cmd_end > file_size || (mode_u16 == 2 && cmd_len < 768) {
+        return Err("色彩数据区超出文件范围".into());
+    }
 
-    let res_len = u64::from(read_u32_r(&mut file)?);
-    let mut pos = file.stream_position().map_err(|e| e.to_string())?;
+    let res_len_pos = cmd_end;
+    file.seek(SeekFrom::Start(res_len_pos))
+        .map_err(|e| format!("定位资源区失败：{e}"))?;
+    let res_len = u64::from(u32::from_be_bytes(
+        read_array::<4, _>(&mut file).map_err(|e| format!("读取资源区长度失败：{e}"))?,
+    ));
+    let pos = res_len_pos + 4;
     let res_end = pos.checked_add(res_len).ok_or("资源区溢出")?;
-    if res_end > file_size {
+    if res_len > MAX_RESOURCE_BYTES || res_end > file_size {
         return Err("资源区超出文件范围".into());
     }
+
     let mut dpi_str = String::new();
     let mut icc_present = false;
-    while pos + 12 <= res_end {
-        file.seek(SeekFrom::Start(pos)).map_err(|e| e.to_string())?;
+    let mut has_real_merged = true;
+    let mut cursor = pos;
+    while cursor < res_end {
+        if res_end - cursor < 12 {
+            return Err("图像资源头不完整".into());
+        }
+        file.seek(SeekFrom::Start(cursor))
+            .map_err(|e| e.to_string())?;
         let head = read_array::<7, _>(&mut file).map_err(|e| e.to_string())?;
         if &head[..4] != b"8BIM" && &head[..4] != b"8B64" {
-            break;
+            return Err("图像资源签名无效".into());
         }
         let id = be_u16(&head[4..6]);
         let name_block = (u64::from(head[6]) + 2) & !1u64;
-        let size_pos = pos + 6 + name_block;
+        let size_pos = cursor
+            .checked_add(6 + name_block)
+            .ok_or_else(|| "资源名称偏移溢出".to_string())?;
         let data_pos = size_pos + 4;
+        if data_pos > res_end {
+            return Err("图像资源头越界".into());
+        }
         file.seek(SeekFrom::Start(size_pos))
             .map_err(|e| e.to_string())?;
-        let data_len = u64::from(read_u32_r(&mut file)?);
-        let next = data_pos + ((data_len + 1) & !1u64);
+        let data_len = u64::from(u32::from_be_bytes(
+            read_array::<4, _>(&mut file).map_err(|e| e.to_string())?,
+        ));
+        let padded = data_len
+            .checked_add(1)
+            .map(|v| v & !1u64)
+            .ok_or_else(|| "资源长度溢出".to_string())?;
+        let next = data_pos
+            .checked_add(padded)
+            .ok_or_else(|| "资源数据偏移溢出".to_string())?;
         if next > res_end {
-            break;
+            return Err("图像资源数据越界".into());
         }
-        if id == 0x040F && data_len > 0 {
-            icc_present = true;
-        } else if id == 0x03ED && data_len >= 16 {
-            file.seek(SeekFrom::Start(data_pos))
-                .map_err(|e| e.to_string())?;
-            let res = read_array::<16, _>(&mut file).map_err(|e| e.to_string())?;
-            let h_dpi = (f64::from(be_u32(&res[0..4])) / 65536.0).round();
-            if h_dpi > 0.0 {
-                dpi_str = format!("{h_dpi:.0} DPI");
+        if &head[..4] == b"8BIM" {
+            if id == 0x040F && data_len > 0 {
+                icc_present = true;
+            } else if id == 0x03ED && data_len >= 16 {
+                file.seek(SeekFrom::Start(data_pos))
+                    .map_err(|e| e.to_string())?;
+                let res = read_array::<16, _>(&mut file).map_err(|e| e.to_string())?;
+                let h_dpi = (f64::from(be_u32(&res[0..4])) / 65536.0).round();
+                if h_dpi > 0.0 {
+                    dpi_str = format!("{h_dpi:.0} DPI");
+                }
+            } else if id == 0x0421 && data_len >= 5 {
+                file.seek(SeekFrom::Start(data_pos))
+                    .map_err(|e| e.to_string())?;
+                let vi = read_array::<5, _>(&mut file).map_err(|e| e.to_string())?;
+                has_real_merged = vi[4] != 0;
             }
         }
-        pos = next;
+        cursor = next;
     }
+
     file.seek(SeekFrom::Start(res_end))
         .map_err(|e| e.to_string())?;
-
     let section_len = read_section_length(&mut file, len_size)?;
     let section_start = res_end + len_size;
-    let section_end = section_start + section_len;
+    let section_end = section_start
+        .checked_add(section_len)
+        .ok_or_else(|| "Layer/Mask 区偏移溢出".to_string())?;
     if section_end > file_size {
         return Err("Layer/Mask 区超出文件".into());
     }
-
-    let mut recs: Vec<Rec> = Vec::new();
 
     if section_len >= len_size + 2 {
         file.seek(SeekFrom::Start(section_start))
             .map_err(|e| e.to_string())?;
         let info_len = read_section_length(&mut file, len_size)?;
-        let info_end = section_start + len_size + info_len;
+        let info_start = section_start + len_size;
+        let info_end = info_start
+            .checked_add(info_len)
+            .ok_or_else(|| "图层信息偏移溢出".to_string())?;
         if info_len >= 2 && info_end <= section_end {
-            let mut cur = section_start + len_size;
-            let count_raw = be_i16(&read_array::<2, _>(&mut file).map_err(|e| e.to_string())?);
-            cur += 2;
-            let count = count_raw.unsigned_abs() as usize;
-            for idx in 0..count {
-                if cur + 18 > info_end {
-                    break;
-                }
-                file.seek(SeekFrom::Start(cur)).map_err(|e| e.to_string())?;
-                let rh = read_array::<18, _>(&mut file).map_err(|e| e.to_string())?;
-                let top = be_i32(&rh[0..4]);
-                let left = be_i32(&rh[4..8]);
-                let bottom = be_i32(&rh[8..12]);
-                let right = be_i32(&rh[12..16]);
-                let nch = usize::from(be_u16(&rh[16..18]));
-                if nch > 56 {
-                    return Err("图层通道数异常".into());
-                }
-                cur += 18;
-                let mut has_any_len = false;
-                for _ in 0..nch {
-                    if cur + 2 + len_size > info_end {
-                        return Err("图层通道记录越界".into());
-                    }
-                    file.seek(SeekFrom::Start(cur)).map_err(|e| e.to_string())?;
-                    let id = be_i16(&read_array::<2, _>(&mut file).map_err(|e| e.to_string())?);
-                    cur += 2;
-                    let clen = read_len_r(&mut file, if version == 2 { 8 } else { 4 })?;
-                    if id >= 0 && clen > 0 {
-                        has_any_len = true;
-                    }
-                    cur += if version == 2 { 8 } else { 4 };
-                }
-                if cur + 16 > info_end {
-                    return Err("图层记录尾部越界".into());
-                }
-                file.seek(SeekFrom::Start(cur)).map_err(|e| e.to_string())?;
-                let tail = read_array::<16, _>(&mut file).map_err(|e| e.to_string())?;
-                if &tail[0..4] != b"8BIM" {
-                    return Err("图层混合签名无效".into());
-                }
-                let opacity = tail[8];
-                let flags = tail[10];
-                let extra_len = u64::from(be_u32(&tail[12..16]));
-                let extra_start = cur + 16;
-                let extra_end = (extra_start + extra_len).min(info_end);
-                let has_px = right > left && bottom > top && has_any_len;
-
-                let mut name_pas = String::new();
-                let mut name_uni: Option<String> = None;
-                let mut section: u32 = 0;
-                if extra_len >= 8 && extra_start + 8 <= extra_end {
-                    file.seek(SeekFrom::Start(extra_start))
-                        .map_err(|e| e.to_string())?;
-                    let mlen = u64::from(read_u32_r(&mut file)?);
-                    let after_mask = extra_start + 4 + ((mlen + 1) & !1);
-                    if after_mask + 4 <= extra_end {
-                        file.seek(SeekFrom::Start(after_mask))
-                            .map_err(|e| e.to_string())?;
-                        let blen = u64::from(read_u32_r(&mut file)?);
-                        let tag_start = after_mask + 4 + blen;
-                        if tag_start < extra_end {
-                            file.seek(SeekFrom::Start(tag_start))
-                                .map_err(|e| e.to_string())?;
-                            let p_len = u64::from(
-                                read_array::<1, _>(&mut file).map_err(|e| e.to_string())?[0],
-                            );
-                            if p_len > 0 && tag_start + 1 + p_len <= extra_end {
-                                let nb = read_exact_vec(&mut file, p_len as usize)
-                                    .map_err(|e| e.to_string())?;
-                                name_pas = String::from_utf8_lossy(&nb).into_owned();
-                            }
-                            let padded = (p_len + 4) & !3;
-                            let mut tp = tag_start + padded;
-                            while tp + 12 <= extra_end {
-                                file.seek(SeekFrom::Start(tp)).map_err(|e| e.to_string())?;
-                                let th =
-                                    read_array::<12, _>(&mut file).map_err(|e| e.to_string())?;
-                                if &th[0..4] != b"8BIM" && &th[0..4] != b"8B64" {
-                                    break;
-                                }
-                                let key = [th[4], th[5], th[6], th[7]];
-                                let tlen = u64::from(be_u32(&th[8..12]));
-                                let dpos = tp + 12;
-                                if dpos + tlen > extra_end || tlen > 4 * 1024 * 1024 {
-                                    break;
-                                }
-                                if &key == b"luni" && tlen >= 4 {
-                                    file.seek(SeekFrom::Start(dpos))
-                                        .map_err(|e| e.to_string())?;
-                                    let n = read_u32_r(&mut file)? as u64;
-                                    if n > 0 && n <= 4096 && 4 + n * 2 <= tlen {
-                                        let raw = read_exact_vec(&mut file, (n * 2) as usize)
-                                            .map_err(|e| e.to_string())?;
-                                        let u16s: Vec<u16> =
-                                            raw.chunks_exact(2).map(|c| be_u16(c)).collect();
-                                        name_uni = String::from_utf16(&u16s).ok();
-                                    }
-                                } else if (&key == b"lsct" || &key == b"lsdk") && tlen >= 4 {
-                                    file.seek(SeekFrom::Start(dpos))
-                                        .map_err(|e| e.to_string())?;
-                                    section = read_u32_r(&mut file)?;
-                                }
-                                tp = dpos + ((tlen + 1) & !1);
-                            }
-                        }
-                    }
-                }
-                let name = name_uni
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(name_pas);
-                recs.push(Rec {
-                    idx,
-                    name,
-                    section,
-                    visible: flags & 2 == 0,
-                    opacity,
-                    has_pixels: has_px,
-                });
-                cur = extra_start + extra_len;
+            let count = i16::from_be_bytes(
+                read_array::<2, _>(&mut file).map_err(|e| e.to_string())?,
+            );
+            if count == i16::MIN {
+                return Err("PSD 图层数量无效".into());
             }
         }
     }
 
-    let (real_layers, out) = flatten_psd_layer_recs(&recs);
-
-    let meta = FileMeta {
+    Ok(FileMeta {
         width,
         height,
         page_count: 1,
-        color_mode: crate::decode::color_mode_name(color_mode).to_string(),
+        color_mode: color_mode_name(ColorMode::from_u16(mode_u16)).into(),
         bit_depth: format!("{depth} 位/通道"),
         dpi: dpi_str,
-        layer_count: real_layers,
         channels,
         icc_present,
-        extra: String::new(),
-    };
-    Ok((meta, out))
+        extra: if has_real_merged {
+            "合并图实时分块渲染".into()
+        } else {
+            "内嵌预览（未保存合并图，按 P 用 Photoshop 打开原图）".into()
+        },
+    })
 }
 
 #[cfg(test)]
-mod meta_layer_tests {
+mod read_psd_meta_tests {
     use super::*;
+    use rust_motion_psd::builder::PixelData;
+    use rust_motion_psd::{Compression, LayerSpec, PsdBuilder};
+
     #[test]
-    #[ignore = "manual local benchmark"]
-    fn read_222_psd_meta_layers() {
-        // 手动验证：设置 KV_TEST_PSD 指向真实 PSD 文件后运行。
-        let Ok(p_env) = std::env::var("KV_TEST_PSD") else {
-            return;
+    fn reads_meta_with_layer_records_and_skips_icc_alloc() {
+        let dir = std::env::temp_dir().join(format!("kv-psd-meta-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("with_layers.psd");
+        let mut b = PsdBuilder::new(120, 80)
+            .resolution(144.0)
+            .resource(rust_motion_psd::resources::ImageResource::new(
+                rust_motion_psd::resources::ids::ICC_PROFILE,
+                vec![0xABu8; 1024 * 1024],
+            ))
+            .compression(Compression::Rle);
+        b.push_layer(LayerSpec::new(
+            "bg",
+            0,
+            0,
+            60,
+            40,
+            PixelData::Rgba8(vec![120u8; 60 * 40 * 4]),
+        ));
+        b.composite(PixelData::Rgba8(vec![200u8; 120 * 80 * 4]));
+        let mut bytes = b.to_bytes().unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+
+        let meta = read_psd_meta(&path).unwrap();
+        assert_eq!((meta.width, meta.height), (120, 80));
+        assert_eq!(meta.page_count, 1);
+        assert!(meta.color_mode.contains("RGB"));
+        assert_eq!(meta.bit_depth, "8 位/通道");
+        assert_eq!(meta.dpi, "144 DPI");
+        assert!(meta.icc_present);
+        assert!(meta.channels >= 3);
+
+        // Corrupt Layer/Mask section length to overflow u64 range: must return Err cleanly.
+        let cmd_len = u32::from_be_bytes(bytes[26..30].try_into().unwrap()) as usize;
+        let res_len_pos = 26 + 4 + cmd_len;
+        let res_len = u32::from_be_bytes(bytes[res_len_pos..res_len_pos + 4].try_into().unwrap()) as usize;
+        let res_end = res_len_pos + 4 + res_len;
+        let len_size = 4usize;
+        bytes[res_end..res_end + len_size].copy_from_slice(&u32::MAX.to_be_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(read_psd_meta(&path).is_err());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn rejects_layer_section_beyond_eof() {
+        let dir = std::env::temp_dir().join(format!("kv-psd-meta-eof-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bad.psd");
+        let b = PsdBuilder::new(16, 16).compression(Compression::Raw);
+        let mut bytes = b.to_bytes().unwrap();
+        let cmd_len = u32::from_be_bytes(bytes[26..30].try_into().unwrap()) as usize;
+        let res_len_pos = 26 + 4 + cmd_len;
+        let res_len = u32::from_be_bytes(bytes[res_len_pos..res_len_pos + 4].try_into().unwrap()) as usize;
+        let sec_pos = res_len_pos + 4 + res_len;
+        bytes[sec_pos..sec_pos + 4].copy_from_slice(&0x00ff_ffffu32.to_be_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(read_psd_meta(&path).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn read_psd_meta_labels_non_real_merged_as_embedded_preview() {
+        use rust_motion_psd::builder::PixelData;
+        let mut b = PsdBuilder::new(32, 16).compression(Compression::Zip);
+        b.composite(PixelData::Rgba8(vec![255u8; 32 * 16 * 4]));
+        let bytes = b.to_bytes().unwrap();
+        // Inject VersionInfo resource (0x0421) with hasRealMergedData = false into image resources.
+        let mut with_vi = Vec::new();
+        with_vi.extend_from_slice(&bytes[..26]);
+        // Color mode section
+        let cmd_len = u32::from_be_bytes(bytes[26..30].try_into().unwrap()) as usize;
+        with_vi.extend_from_slice(&bytes[26..30 + cmd_len]);
+        let res_pos = 30 + cmd_len;
+        let old_res_len = u32::from_be_bytes(bytes[res_pos..res_pos + 4].try_into().unwrap()) as usize;
+        let vi_res: Vec<u8> = {
+            let mut v = Vec::new();
+            v.extend_from_slice(b"8BIM");
+            v.extend_from_slice(&0x0421u16.to_be_bytes());
+            v.push(0);
+            v.push(0);
+            v.extend_from_slice(&5u32.to_be_bytes());
+            v.extend_from_slice(&[0, 0, 0, 0, 0]); // hasRealMergedData = false
+            v.push(0); // even pad
+            v
         };
-        let p = Path::new(&p_env);
-        if p.exists() {
-            let t = std::time::Instant::now();
-            let (meta, layers) = read_psd_meta_and_layers(p).unwrap();
-            eprintln!(
-                "PSD meta read in {:.1}ms: {}x{} layers={} list={:?}",
-                t.elapsed().as_secs_f64() * 1000.0,
-                meta.width,
-                meta.height,
-                meta.layer_count,
-                layers.len()
-            );
-            assert!(meta.width > 0 && meta.height > 0);
-            let full = crate::decode::decode_psd(p, true).unwrap();
-            assert_eq!(
-                meta.layer_count, full.meta.layer_count,
-                "layer_count mismatch"
-            );
-            assert_eq!(layers.len(), full.layers.len(), "layer list len mismatch");
-            for (a, b) in layers.iter().zip(full.layers.iter()) {
-                assert_eq!(
-                    (
-                        a.index,
-                        &a.name,
-                        a.depth,
-                        a.is_group,
-                        a.visible,
-                        a.opacity,
-                        a.collapsed_by_default
-                    ),
-                    (
-                        b.index,
-                        &b.name,
-                        b.depth,
-                        b.is_group,
-                        b.visible,
-                        b.opacity,
-                        b.collapsed_by_default
-                    ),
-                    "layer entry mismatch"
-                );
-            }
-        }
+        let new_res_len = old_res_len + vi_res.len();
+        with_vi.extend_from_slice(&(new_res_len as u32).to_be_bytes());
+        with_vi.extend_from_slice(&bytes[res_pos + 4..res_pos + 4 + old_res_len]);
+        with_vi.extend_from_slice(&vi_res);
+        with_vi.extend_from_slice(&bytes[res_pos + 4 + old_res_len..]);
+
+        let p = std::env::temp_dir().join(format!("kv-meta-false-{}.psd", std::process::id()));
+        std::fs::write(&p, &with_vi).unwrap();
+        let meta = read_psd_meta(&p).unwrap();
+        assert_eq!((meta.width, meta.height), (32, 16));
+        assert!(meta.extra.contains("内嵌预览"), "unexpected extra: {}", meta.extra);
+        std::fs::remove_file(&p).ok();
     }
 }
 
@@ -1802,7 +1953,7 @@ mod psd_color_check_tests {
         if !p.exists() {
             return;
         }
-        let full = crate::decode::decode_psd(p, false).unwrap();
+        let full = crate::decode::decode_psd(&p).unwrap();
         eprintln!(
             "full composite size={}x{}",
             full.rgba.width(),
@@ -1813,7 +1964,7 @@ mod psd_color_check_tests {
             "row reader: w={} h={} color_mode={} merged_alpha={} depth={}",
             r.width, r.height, r.color_mode, r.merged_alpha, r.depth
         );
-        // decode_psd(false) 默认按 THUMB_EDGE 缩略；这里用 decode_composite 读取较大合并图做对比
+        // decode_psd 默认缩到 DISPLAY_EDGE；这里用 decode_composite 读取较大合并图做对比
         let full2 = crate::psd_preview::decode_composite(p, Some(4096)).unwrap();
         eprintln!(
             "composite full size={}x{}",
@@ -2026,6 +2177,42 @@ mod zip_and_alpha_tests {
     }
 
     #[test]
+    fn zip_cmyk_alpha_region_decodes_in_single_forward_pass_and_cancels() {
+        let w = 64u32;
+        let h = 400u32;
+        let n = (w * h) as usize;
+        let cmyk: Vec<u8> = (0..n)
+            .flat_map(|i| [(i % 200) as u8, 50, 60, 70, ((i * 7) % 255) as u8])
+            .collect();
+        let mut cb = PsdBuilder::new(w, h)
+            .color_mode(ColorMode::Cmyk)
+            .compression(Compression::Zip);
+        cb.composite(PixelData::Cmyka8(cmyk));
+        let cpath = temp_psd("cmyk_zip_single_pass", &cb.to_bytes().unwrap());
+        let mut cr = PsdRowReader::open(&cpath).unwrap();
+        assert_eq!(cr.color_mode, 4);
+        assert!(cr.has_merged_alpha());
+        let cancel = std::cell::Cell::new(0usize);
+        // Cancel immediately when requested: the alpha+cmyk path must check cancel.
+        let early = cr.decode_region_cmyk_rgba_cancellable(0, h - 20, w, 20, &|| {
+            cancel.set(cancel.get() + 1);
+            cancel.get() > 1
+        });
+        assert!(early.is_err(), "expected cancelled CMYK+alpha region");
+        cancel.set(0);
+        let before = cr.zip_inflated_bytes;
+        let img = cr.decode_region_cmyk_rgba_cancellable(0, h - 20, w, 20, &|| cancel.get() > 1).unwrap();
+        assert_eq!((img.width(), img.height()), (w, 20));
+        let inflated = cr.zip_inflated_bytes - before;
+        let raw_total = (cr.color_channels as usize + 1) * cr.row_bytes * h as usize;
+        assert!(
+            inflated <= raw_total + cr.row_bytes * 32,
+            "CMYK+alpha region must inflate at most once: inflated={inflated}, raw_total={raw_total}"
+        );
+        std::fs::remove_file(&cpath).ok();
+    }
+
+    #[test]
     fn cancellable_and_file_sharing_while_open() {
         let w = 64u32;
         let h = 600u32;
@@ -2168,233 +2355,40 @@ mod zip_and_alpha_tests {
         std::fs::remove_file(&path).expect("PSD file should allow delete while reader is alive");
         std::fs::remove_dir_all(&dir).ok();
     }
-}
-
-#[cfg(test)]
-pub(crate) mod psd_group_fixture {
-    use rust_motion_psd::{Compression, GroupSpec, LayerSpec, PixelData, PsdBuilder};
-    use std::path::PathBuf;
-
-    fn solid_vec(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
-        let n = (w as usize) * (h as usize);
-        let mut v = Vec::with_capacity(n * 4);
-        for _ in 0..n {
-            v.extend_from_slice(&rgba);
-        }
-        v
-    }
-
-    fn solid(w: u32, h: u32, rgba: [u8; 4]) -> PixelData {
-        PixelData::Rgba8(solid_vec(w, h, rgba))
-    }
-
-    pub(crate) fn build_group_psd_bytes() -> Vec<u8> {
-        let mut b = PsdBuilder::new(64, 64).compression(Compression::Rle);
-        b.push_layer(LayerSpec::new(
-            "BottomLayer",
-            0,
-            0,
-            64,
-            64,
-            solid(64, 64, [255, 0, 255, 255]),
-        ));
-        let mut hg = GroupSpec::new("隐藏组");
-        hg.visible = false;
-        hg.open = false;
-        b.begin_group(hg);
-        b.push_layer(LayerSpec::new(
-            "InsideHidden",
-            16,
-            16,
-            16,
-            16,
-            solid(16, 16, [255, 255, 0, 255]),
-        ));
-        b.end_group().unwrap();
-        let mut ga = GroupSpec::new("配色方案A");
-        ga.open = true;
-        ga.opacity = 200;
-        b.begin_group(ga);
-        let mut ah = LayerSpec::new("A_hidden", 32, 32, 16, 16, solid(16, 16, [255, 255, 255, 255]));
-        ah.visible = false;
-        b.push_layer(ah);
-        let mut sb = GroupSpec::new("子方案B");
-        sb.open = false;
-        sb.opacity = 128;
-        b.begin_group(sb);
-        b.push_layer(LayerSpec::new(
-            "B_only",
-            16,
-            0,
-            16,
-            16,
-            solid(16, 16, [0, 0, 255, 255]),
-        ));
-        b.end_group().unwrap();
-        b.push_layer(LayerSpec::new(
-            "A_top",
-            0,
-            16,
-            16,
-            16,
-            solid(16, 16, [255, 0, 0, 255]),
-        ));
-        b.end_group().unwrap();
-        b.push_layer(LayerSpec::new(
-            "TopLayer",
-            0,
-            0,
-            16,
-            16,
-            solid(16, 16, [0, 255, 0, 255]),
-        ));
-        b.composite(PixelData::Rgba8(solid_vec(64, 64, [128, 128, 128, 255])));
-        b.to_bytes().unwrap()
-    }
-
-    pub(crate) fn write_group_psd(tag: &str) -> PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let p = std::env::temp_dir().join(format!(
-            "kakaview-psd-grp-{tag}-{}-{nanos}.psd",
-            std::process::id()
-        ));
-        std::fs::write(&p, build_group_psd_bytes()).unwrap();
-        p
-    }
-
-    /// 期望的顶层在前扁平列表：(index, name, depth, is_group, visible, opacity, collapsed_by_default)
-    pub(crate) fn expected_tuples() -> Vec<(usize, String, usize, bool, bool, u8, bool)> {
-        [
-            (11, "TopLayer", 0, false, true, 255, false),
-            (10, "配色方案A", 0, true, true, 200, false),
-            (9, "A_top", 1, false, true, 255, false),
-            (8, "子方案B", 1, true, true, 128, true),
-            (7, "B_only", 2, false, true, 255, false),
-            (5, "A_hidden", 1, false, false, 255, false),
-            (3, "隐藏组", 0, true, false, 255, true),
-            (2, "InsideHidden", 1, false, false, 255, false),
-            (0, "BottomLayer", 0, false, true, 255, false),
-        ]
-        .into_iter()
-        .map(|(i, n, d, g, v, o, c)| (i, n.to_string(), d, g, v, o, c))
-        .collect()
-    }
-}
-
-#[cfg(test)]
-mod psd_group_tests {
-    use super::*;
-
-    fn rec(idx: usize, section: u32, vis: bool, has_px: bool) -> Rec {
-        Rec {
-            idx,
-            name: format!("n{idx}"),
-            section,
-            visible: vis,
-            opacity: 255,
-            has_pixels: has_px,
-        }
-    }
-
     #[test]
-    fn flatten_recs_builds_nested_groups_in_ps_panel_order() {
-        // 文件顺序自底向上：divG1, Lbottom, divSub, Lsub, folderSub, LtopInG1, folderG1, LaboveG1
-        let recs = vec![
-            rec(0, 3, true, false),
-            rec(1, 0, true, true),
-            rec(2, 3, true, false),
-            rec(3, 0, true, true),
-            rec(4, 2, true, false),
-            rec(5, 0, false, true),
-            rec(6, 1, true, false),
-            rec(7, 0, true, true),
-        ];
-        let (real_layers, out) = flatten_psd_layer_recs(&recs);
-        assert_eq!(real_layers, 4);
-        let summary: Vec<_> = out
-            .iter()
-            .map(|l| (l.index, l.depth, l.is_group, l.visible, l.collapsed_by_default))
-            .collect();
-        assert_eq!(
-            summary,
-            vec![
-                (7, 0, false, true, false),
-                (6, 0, true, true, false),
-                (5, 1, false, false, false),
-                (4, 1, true, true, true),
-                (3, 2, false, true, false),
-                (1, 1, false, true, false),
-            ]
-        );
-    }
-
-    #[test]
-    fn flatten_recs_propagates_hidden_parent_and_skips_empty_groups() {
-        // 隐藏组内含可见子层；空组只有 divider + folder，不应出现在列表中
-        let recs = vec![
-            rec(0, 3, true, false),
-            rec(1, 0, true, true),
-            rec(2, 2, false, false),
-            rec(3, 3, true, false),
-            rec(4, 2, true, false),
-            rec(5, 0, true, true),
-        ];
-        let (real_layers, out) = flatten_psd_layer_recs(&recs);
-        assert_eq!(real_layers, 2);
-        let summary: Vec<_> = out
-            .iter()
-            .map(|l| (l.index, l.depth, l.is_group, l.visible, l.collapsed_by_default))
-            .collect();
-        assert_eq!(
-            summary,
-            vec![(5, 0, false, true, false), (2, 0, true, false, true), (1, 1, false, false, false)]
-        );
-    }
-
-    #[test]
-    fn flatten_recs_tolerates_unclosed_and_missing_dividers() {
-        let unclosed = vec![
-            rec(0, 3, true, false),
-            rec(1, 0, true, true),
-            rec(2, 0, true, true),
-        ];
-        let (_, out) = flatten_psd_layer_recs(&unclosed);
-        let indices: Vec<usize> = out.iter().map(|l| l.index).collect();
-        assert_eq!(indices, vec![2, 1]);
-
-        let orphan_folder = vec![
-            rec(0, 2, true, false),
-            rec(1, 0, true, true),
-        ];
-        let (_, out) = flatten_psd_layer_recs(&orphan_folder);
-        let indices: Vec<usize> = out.iter().map(|l| l.index).collect();
-        assert_eq!(indices, vec![1]);
-    }
-
-    #[test]
-    fn read_psd_meta_and_layers_matches_expected_groups_from_file() {
-        let path = psd_group_fixture::write_group_psd("meta");
-        let (meta, layers) = read_psd_meta_and_layers(&path).unwrap();
-        assert_eq!((meta.width, meta.height), (64, 64));
-        assert_eq!(meta.layer_count, 6);
-        let got: Vec<_> = layers
-            .iter()
-            .map(|l| {
-                (
-                    l.index,
-                    l.name.clone(),
-                    l.depth,
-                    l.is_group,
-                    l.visible,
-                    l.opacity,
-                    l.collapsed_by_default,
-                )
+    fn zip_fit_decode_inflates_stream_at_most_once() {
+        let dir = std::env::temp_dir().join(format!("kv-psd-zip-once-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let w = 3200u32;
+        let h = 3200u32;
+        let n = (w * h) as usize;
+        let raw: Vec<u8> = (0..n)
+            .flat_map(|i| {
+                [
+                    ((i * 13 + (i / w as usize) * 7) % 251) as u8,
+                    ((i * 17 + (i / w as usize) * 11) % 241) as u8,
+                    ((i * 23) % 239) as u8,
+                    255,
+                ]
             })
             .collect();
-        assert_eq!(got, psd_group_fixture::expected_tuples());
-        let _ = std::fs::remove_file(&path);
+        let mut b = PsdBuilder::new(w, h).compression(Compression::ZipPrediction);
+        b.composite(PixelData::Rgba8(raw));
+        let path = dir.join("zip_once.psd");
+        std::fs::write(&path, b.to_bytes().unwrap()).unwrap();
+        let mut r = PsdRowReader::open(&path).unwrap();
+        r.zip_inflated_bytes = 0;
+        let img = r.decode_fit_rgba(800, || true).unwrap();
+        assert_eq!((img.width(), img.height()), (800, 800));
+        let total_stream = (u64::from(w) * u64::from(h) * 3) as usize;
+        assert!(
+            r.zip_inflated_bytes <= total_stream + total_stream / 4,
+            "ZIP fit decode inflated {} bytes for a {} byte stream (re-decompressing from byte 0 on every band)",
+            r.zip_inflated_bytes,
+            total_stream
+        );
+        drop(r);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
+

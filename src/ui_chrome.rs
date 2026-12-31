@@ -582,10 +582,17 @@ fn show_top_menu(app: &mut super::KakaViewApp, ui: &mut Ui) {
         widgets::close_all_menus(ui.ctx());
         app.settings_open = true;
     }
-    if widgets::menu_item(ui, Some(Icon::Restore), "设为默认看图器…", "", false).clicked() {
+    if widgets::menu_item(
+        ui,
+        Some(Icon::Restore),
+        "文件关联与打开方式…",
+        "",
+        false,
+    )
+    .clicked()
+    {
         widgets::close_all_menus(ui.ctx());
         app.assoc_open = true;
-        app.assoc_stats_cache = None;
     }
     if widgets::menu_item(ui, Some(Icon::Keyboard), "键盘快捷键", "/", false).clicked() {
         widgets::close_all_menus(ui.ctx());

@@ -52,7 +52,6 @@ struct KakaViewApp {
     settings_open: bool,
     about_open: bool,
     assoc_confirm_unreg: bool,
-    assoc_stats_cache: Option<(f32, usize, usize, Vec<Option<String>>)>,
     raw_press_pos: Option<Pos2>,
     pan_last_pos: Option<Pos2>,
     /// 工具栏最近一次交互/靠近底部的时刻（用于闲置自动收回）
@@ -115,28 +114,18 @@ impl KakaViewApp {
         install_fonts(&cc.egui_ctx);
         let hwnd = window_shell::from_cc(cc);
         let brand_tex = load_brand_texture(&cc.egui_ctx);
-        // 关联注册只在缺失或程序路径改变时执行，而且放到后台，避免默认看图器
-        // 双击时等待大量注册表写入与资源管理器刷新。
+        // 启动时绝不自动注册文件格式关联或缩略图处理器，尊重用户在设置里的勾选；
+        // 仅在用户开启了「自动右键菜单」且缺失时于后台补齐一级右键菜单。
         let isolated = config::is_isolated_mode();
         let mut st = ViewerState::new(config::AppConfig::load());
         let needs_context_menu = !isolated
             && st.config.auto_context_menu
             && !assoc::is_context_menu_registered();
-        let needs_open_with = !isolated && !assoc::is_open_with_registered();
-        let needs_thumbnail = !isolated && !assoc::is_thumbnail_handler_registered();
-        if needs_context_menu || needs_open_with || needs_thumbnail {
+        if needs_context_menu {
             let _ = std::thread::Builder::new()
-                .name("kakaview-association".into())
-                .spawn(move || {
-                    if needs_context_menu {
-                        let _ = assoc::register_context_menu();
-                    }
-                    if needs_open_with {
-                        let _ = assoc::register_open_with_only();
-                    }
-                    if needs_thumbnail {
-                        let _ = assoc::register_thumbnail_handler();
-                    }
+                .name("kakaview-context-menu".into())
+                .spawn(|| {
+                    let _ = assoc::register_context_menu();
                 });
         }
 
@@ -161,7 +150,7 @@ impl KakaViewApp {
         if demo {
             st.open_samples();
         } else if !initial_args.is_empty() {
-            st.open_paths(initial_args);
+            st.open_external_paths(initial_args);
         }
         let init_window_on_top = st.config.window_on_top;
         let update_feed = kakaview_core::updater::configured_feed(&st.config.update_feed_url);
@@ -184,7 +173,6 @@ impl KakaViewApp {
             settings_open: false,
             about_open: false,
             assoc_confirm_unreg: false,
-            assoc_stats_cache: None,
             raw_press_pos: None,
             pan_last_pos: None,
             toolbar_active_until: 0.0,
@@ -1125,7 +1113,7 @@ impl KakaViewApp {
 
         let cur_for_eng = self.st.current_image_key();
         let engine_tex = cur_for_eng.as_ref().and_then(|ck| {
-            if self.st.engine.is_key_active(&ck.path, ck.page, ck.layer) {
+            if self.st.engine.is_key_active(&ck.path, ck.page) {
                 self.st.engine.fit_texture()
             } else {
                 None
@@ -1395,7 +1383,7 @@ impl KakaViewApp {
         ui.ctx().request_repaint_after(Duration::from_millis(32));
     }
 
-    /// 加载占位卡的基准宽高：优先当前文档元信息（翻页 / 换图层时还在），
+    /// 加载占位卡的基准宽高：优先当前文档元信息（翻页时还在），
     /// 其次已就绪的缩略图比例，都不知道时退回 16:9。
     /// 16:9 取足够大的基准值，交给 `display_target_size` 按可用空间等比缩到"适应窗口"大小。
     fn loading_placeholder_base(&self) -> (f32, f32) {
@@ -1481,17 +1469,7 @@ impl KakaViewApp {
 
     fn draw_error_card(&mut self, ui: &mut Ui, rect: Rect, err: &str) {
         let palette = theme::active_palette();
-        let layer_selected = self.st.selected_layer.is_some();
-        // 图层 / 选择类错误：选中的那个图层本身不可看，文件整体没问题；其余按"文件打不开"处理
-        let selection = layer_selected
-            || err.contains("图层组或分隔标记")
-            || err.contains("所选图层")
-            || err.contains("请选择");
-        let title = if selection {
-            "当前图层不可看"
-        } else {
-            "这个文件打不开"
-        };
+        let title = "这个文件打不开";
 
         let pad = theme::space::XL;
         let title_h = theme::TYPE_HEADING;
@@ -1507,8 +1485,8 @@ impl KakaViewApp {
             .current_path()
             .and_then(|p| p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()))
             .is_some_and(|ext| ext == "pdf" || ext == "ai");
-        let password_err = !selection && (self.st.is_current_pdf_password_cancelled() || (is_pdf_err && is_pdf_ext));
-        let show_second_row = !layer_selected && !password_err;
+        let password_err = self.st.is_current_pdf_password_cancelled() || (is_pdf_err && is_pdf_ext);
+        let show_second_row = !password_err;
         let card_w = (rect.width() - pad * 2.0).clamp(240.0, if password_err { 500.0 } else { 440.0 });
         let card_h = pad
             + title_h
@@ -1625,17 +1603,7 @@ impl KakaViewApp {
                         ui.ctx().data_mut(|d| d.insert_temp(copied_id, now));
                     }
                     ui.add_space(theme::space::M);
-                    if layer_selected {
-                        if widgets::Button::new("查看整个文件")
-                            .variant(widgets::ButtonVariant::Primary)
-                            .size(widgets::ButtonSize::Md)
-                            .icon(Icon::Image)
-                            .show(ui, Id::new("err-whole-file"))
-                            .clicked()
-                        {
-                            self.st.select_psd_layer(None);
-                        }
-                    } else if password_err {
+                    if password_err {
                         if widgets::Button::new("输入密码解锁")
                             .variant(widgets::ButtonVariant::Primary)
                             .size(widgets::ButtonSize::Md)
@@ -3417,7 +3385,7 @@ impl eframe::App for KakaViewApp {
         }
         if ipc_received {
             if !ipc_all_paths.is_empty() {
-                self.st.open_paths(ipc_all_paths);
+                self.st.open_external_paths(ipc_all_paths);
             }
             if let Some(h) = self.hwnd {
                 unsafe {
@@ -4411,7 +4379,6 @@ mod right_click_tests {
             settings_open: false,
             about_open: false,
             assoc_confirm_unreg: false,
-            assoc_stats_cache: None,
             raw_press_pos: None,
             pan_last_pos: None,
             toolbar_active_until: 0.0,

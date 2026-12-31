@@ -75,7 +75,7 @@ impl InstallReport {
         } else {
             s.push_str("快捷方式：已创建开始菜单与桌面快捷方式。\n");
         }
-        s.push_str("\n如需设为默认看图器：打开 KakaView → 右上角“…”→“设为默认看图器”。");
+        s.push_str("\n如需选择格式或设为默认看图器：打开 KakaView → 右上角“…”→“文件关联与打开方式”。");
         s
     }
 }
@@ -210,9 +210,15 @@ pub fn install(target: Option<&Path>) -> Result<InstallReport, String> {
     let uninstall_bat = target_dir.join("uninstall-KakaView.bat");
     write_uninstall_bat(&uninstall_bat)?;
 
-    // 关联注册交给安装后的程序自己执行（它才知道自己的路径）
+    // 关联注册交给安装后的程序自己执行（它才知道自己的路径）；
+    // 已安装过的原地更新只刷新已存在的右键「打开方式」路径与「本软件内」候选，不重置右键勾选与一级菜单。
     let association = if already_installed {
-        crate::assoc::register_all_association(true)
+        crate::assoc::refresh_registered_open_with_paths()
+            .and_then(|()| {
+                crate::assoc::register_default_candidates_for_cfg(
+                    &crate::config::AppConfig::load(),
+                )
+            })
     } else {
         run_register(&installed_exe)
     };

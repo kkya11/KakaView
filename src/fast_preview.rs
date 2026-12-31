@@ -428,7 +428,6 @@ fn decode_png_inner(
             ..Default::default()
         },
         kind: FileKind::Raster,
-        layers: Vec::new(),
         gif_frames: Vec::new(),
     })
 }
@@ -641,7 +640,6 @@ fn decode_jpeg(path: &Path, target_edge: Option<u32>) -> Option<DecodedImage> {
             ..Default::default()
         },
         kind: FileKind::Raster,
-        layers: Vec::new(),
         gif_frames: Vec::new(),
     })
 }

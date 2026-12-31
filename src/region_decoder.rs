@@ -3,16 +3,16 @@
 //! 句柄可跨线程转移；PDFium 非线程安全构建的所有 FPDF_* / FPDFBitmap_* 调用均受
 //! `crate::decode::lock_pdfium()` 全局可重入锁串行保护。
 
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::marker::PhantomData;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use image::{DynamicImage, RgbaImage, imageops};
-use pdfium_render::prelude::{FPDF_BITMAP, FPDF_DOCUMENT, FPDF_PAGE, Pdfium};
+use pdfium_render::prelude::{FPDF_BITMAP, FPDF_DOCUMENT, FPDF_FILEACCESS, FPDF_PAGE, Pdfium};
 use windows::Win32::Foundation::{GENERIC_READ, RPC_E_CHANGED_MODE};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, GUID_WICPixelFormat32bppCMYK,
@@ -30,7 +30,8 @@ const FPDF_ERR_PASSWORD: u32 = 4;
 
 const FALLBACK_GLOBAL_BUDGET_BYTES: usize = 384 * 1024 * 1024;
 const FALLBACK_LOCAL_MAX_BYTES: usize = 48 * 1024 * 1024;
-const FALLBACK_SINGLE_MAX_BYTES: usize = 512 * 1024 * 1024;
+const FALLBACK_SINGLE_MAX_BYTES: usize = 256 * 1024 * 1024;
+const FALLBACK_MAX_PIXELS: u64 = 64_000_000;
 
 static FALLBACK_TOTAL_BYTES: AtomicUsize = AtomicUsize::new(0);
 
@@ -74,11 +75,10 @@ impl RasterSession {
         self.fallback_full = None;
         if self.fallback_cached_bytes > 0 {
             let bytes = self.fallback_cached_bytes;
-            let _ = FALLBACK_TOTAL_BYTES.fetch_update(
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-                |cur| Some(cur.saturating_sub(bytes)),
-            );
+            let _ =
+                FALLBACK_TOTAL_BYTES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                    Some(cur.saturating_sub(bytes))
+                });
             self.fallback_cached_bytes = 0;
         }
     }
@@ -120,37 +120,95 @@ impl RasterSession {
             FALLBACK_TOTAL_BYTES.fetch_sub(bytes, Ordering::Relaxed);
         }
         let shared = std::sync::Arc::new(decoded);
-        {
+        if bytes <= FALLBACK_GLOBAL_BUDGET_BYTES {
             let mut guard = large_fallback_slot()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            *guard = Some((self.path.clone(), self.page, std::sync::Arc::clone(&shared)));
+            *guard = None;
+            *guard = Some((self.path.clone(), self.page, Arc::clone(&shared)));
         }
         f(&shared)
     }
 }
 
+pub fn clear_fallback_cache() {
+    let mut guard = large_fallback_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard = None;
+}
+
 fn decode_fallback_image(path: &Path, orientation: u16) -> Result<RgbaImage, String> {
     let file = std::fs::File::open(path).map_err(|e| format!("无法打开图片回退解码: {e}"))?;
     let mut limits = image::Limits::default();
-    limits.max_alloc = Some(512 * 1024 * 1024);
+    limits.max_alloc = Some(FALLBACK_SINGLE_MAX_BYTES as u64);
     let mut reader = image::ImageReader::new(std::io::BufReader::new(file))
         .with_guessed_format()
         .map_err(|e| format!("识别回退格式失败: {e}"))?;
     reader.limits(limits);
-    let mut decoder = reader
+    let decoder = reader
         .into_decoder()
         .map_err(|e| format!("创建回退解码器失败: {e}"))?;
-    let _ = &mut decoder;
-    let img = DynamicImage::from_decoder(decoder)
+    let (w, h) = image::ImageDecoder::dimensions(&decoder);
+    if u64::from(w) * u64::from(h) > FALLBACK_MAX_PIXELS
+        || image::ImageDecoder::total_bytes(&decoder) > FALLBACK_SINGLE_MAX_BYTES as u64
+    {
+        return Err(format!("图片尺寸过大，跳过回退整图解码: {w}x{h}"));
+    }
+    let mut img = DynamicImage::from_decoder(decoder)
         .map_err(|e| format!("image 回退解码失败: {e}"))?
         .into_rgba8();
-    Ok(apply_exif_orientation(DynamicImage::ImageRgba8(img), orientation).into_rgba8())
+    if img.as_raw().len() > FALLBACK_SINGLE_MAX_BYTES {
+        return Err("回退解码结果超过单图内存上限".into());
+    }
+    let oriented = apply_exif_orientation(DynamicImage::ImageRgba8(img), orientation);
+    img = oriented.into_rgba8();
+    Ok(img)
+}
+
+struct PdfFileAccess {
+    file: std::fs::File,
+    len: u64,
+}
+
+impl PdfFileAccess {
+    fn read_block(&mut self, position: u64, buf: &mut [u8]) -> bool {
+        if position
+            .checked_add(buf.len() as u64)
+            .is_none_or(|end| end > self.len)
+        {
+            return false;
+        }
+        if self.file.seek(SeekFrom::Start(position)).is_err() {
+            return false;
+        }
+        self.file.read_exact(buf).is_ok()
+    }
+}
+
+unsafe extern "C" fn pdf_file_get_block(
+    param: *mut std::ffi::c_void,
+    position: std::os::raw::c_ulong,
+    p_buf: *mut u8,
+    size: std::os::raw::c_ulong,
+) -> std::os::raw::c_int {
+    if param.is_null() || p_buf.is_null() || size == 0 {
+        return 0;
+    }
+    let access = unsafe { &mut *(param as *mut PdfFileAccess) };
+    let buf = unsafe { std::slice::from_raw_parts_mut(p_buf, size as usize) };
+    if access.read_block(u64::from(position), buf) {
+        1
+    } else {
+        0
+    }
 }
 
 struct PdfSession {
     doc_handle: FPDF_DOCUMENT,
     page_handle: FPDF_PAGE,
+    _file_access: Box<FPDF_FILEACCESS>,
+    _file_state: Box<PdfFileAccess>,
     pdfium: &'static Pdfium,
     page_count: usize,
     page_width_pt: f32,
@@ -271,14 +329,10 @@ impl RegionDecoder {
     pub fn open(
         path: &Path,
         page: usize,
-        layer: Option<usize>,
         base_scale: f32,
         pdf_password: Option<&str>,
     ) -> Result<Self, String> {
         if is_psd_path(path) {
-            if layer.is_some() {
-                return Err("PSD 单图层请由上层全尺寸纹理缓存处理".into());
-            }
             let (w, h) = psd_canvas_size(path).unwrap_or((1, 1));
             let psd_icc = crate::psd_rows::PsdRowReader::open(path)
                 .ok()
@@ -305,15 +359,20 @@ impl RegionDecoder {
         if is_pdf_like(path)? {
             let _pdfium_guard = crate::decode::lock_pdfium();
             let pdfium = pdfium_instance()?;
-            let path_str = path.to_string_lossy().replace('/', "\\");
-            let pw_cstr = pdf_password.map(|p| {
-                std::ffi::CString::new(p).unwrap_or_else(|_| std::ffi::CString::new("").unwrap())
+            let file = std::fs::File::open(path).map_err(|e| format!("无法打开 PDF 文件: {e}"))?;
+            let len = file
+                .metadata()
+                .map_err(|e| format!("无法读取 PDF 文件大小: {e}"))?
+                .len();
+            let mut file_state = Box::new(PdfFileAccess { file, len });
+            let mut file_access = Box::new(FPDF_FILEACCESS {
+                m_FileLen: len.min(u64::from(std::os::raw::c_ulong::MAX)) as std::os::raw::c_ulong,
+                m_GetBlock: Some(pdf_file_get_block),
+                m_Param: (&mut *file_state) as *mut PdfFileAccess as *mut std::ffi::c_void,
             });
             let b = pdfium.bindings();
-            let doc_handle = b.FPDF_LoadDocument(
-                &path_str,
-                pw_cstr.as_deref().map(|s| s.to_str().unwrap_or("")),
-            );
+            let doc_handle = b
+                .FPDF_LoadCustomDocument((&mut *file_access) as *mut FPDF_FILEACCESS, pdf_password);
             if doc_handle.is_null() {
                 let code = b.FPDF_GetLastError() as u32;
                 if code == FPDF_ERR_PASSWORD {
@@ -359,6 +418,8 @@ impl RegionDecoder {
                 session: Session::Pdf(PdfSession {
                     doc_handle,
                     page_handle,
+                    _file_access: file_access,
+                    _file_state: file_state,
                     pdfium,
                     page_count,
                     page_width_pt: pw,
@@ -586,6 +647,18 @@ impl RegionDecoder {
         logical_rect: [f32; 4],
         scale: f32,
     ) -> Result<(RgbaImage, [f32; 4]), String> {
+        self.decode_region_exact_cancellable(logical_rect, scale, &|| false)
+    }
+
+    pub fn decode_region_exact_cancellable(
+        &mut self,
+        logical_rect: [f32; 4],
+        scale: f32,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<(RgbaImage, [f32; 4]), String> {
+        if cancel() {
+            return Err("已取消".into());
+        }
         if !matches!(self.session, Session::Pdf(_)) {
             let r = [
                 logical_rect[0].floor().max(0.0) as u32,
@@ -593,33 +666,39 @@ impl RegionDecoder {
                 logical_rect[2].round().max(1.0) as u32,
                 logical_rect[3].round().max(1.0) as u32,
             ];
-            let img = self.decode_region(r, scale)?;
+            let img = self.decode_region_cancellable(r, scale, cancel)?;
             let lr = [r[0] as f32, r[1] as f32, r[2] as f32, r[3] as f32];
             return Ok((img, lr));
         }
         let Session::Pdf(p) = &mut self.session else {
             unreachable!()
         };
-        {
-            let _pdfium_guard = crate::decode::lock_pdfium();
-            let px0 = (logical_rect[0] * scale).round() as i32;
-            let py0 = (logical_rect[1] * scale).round() as i32;
-            let px1 = ((logical_rect[0] + logical_rect[2]) * scale).round() as i32;
-            let py1 = ((logical_rect[1] + logical_rect[3]) * scale).round() as i32;
-            let out_w = (px1 - px0).max(1);
-            let out_h = (py1 - py0).max(1);
-            let s_pdf = p.base_scale * scale;
-            let full_w = (p.page_width_pt * s_pdf).round().max(1.0) as i32;
-            let full_h = (p.page_height_pt * s_pdf).round().max(1.0) as i32;
-            let img = p.render_window(px0, py0, out_w, out_h, full_w, full_h)?;
-            let exact_lr = [
-                px0 as f32 / scale,
-                py0 as f32 / scale,
-                out_w as f32 / scale,
-                out_h as f32 / scale,
-            ];
-            Ok((img, exact_lr))
+        let Some(_pdfium_guard) = crate::decode::lock_pdfium_cancellable(cancel) else {
+            return Err("已取消".into());
+        };
+        if cancel() {
+            return Err("已取消".into());
         }
+        let px0 = (logical_rect[0] * scale).round() as i32;
+        let py0 = (logical_rect[1] * scale).round() as i32;
+        let px1 = ((logical_rect[0] + logical_rect[2]) * scale).round() as i32;
+        let py1 = ((logical_rect[1] + logical_rect[3]) * scale).round() as i32;
+        let out_w = (px1 - px0).max(1);
+        let out_h = (py1 - py0).max(1);
+        let s_pdf = p.base_scale * scale;
+        let full_w = (p.page_width_pt * s_pdf).round().max(1.0) as i32;
+        let full_h = (p.page_height_pt * s_pdf).round().max(1.0) as i32;
+        let img = p.render_window(px0, py0, out_w, out_h, full_w, full_h)?;
+        if cancel() {
+            return Err("已取消".into());
+        }
+        let exact_lr = [
+            px0 as f32 / scale,
+            py0 as f32 / scale,
+            out_w as f32 / scale,
+            out_h as f32 / scale,
+        ];
+        Ok((img, exact_lr))
     }
 
     pub fn decode_region(&mut self, rect: [u32; 4], scale: f32) -> Result<RgbaImage, String> {
@@ -672,16 +751,8 @@ impl RegionDecoder {
             Session::Psd { path, .. } => {
                 let mut r = crate::psd_rows::PsdRowReader::open(path)?;
                 if r.color_mode == 4 {
-                    let cmyk = r.decode_region_cmyk(x, y, w, h)?;
-                    let mut raw = vec![0u8; (w as usize) * (h as usize) * 4];
-                    crate::color_mgmt::psd_stored_cmyk_to_rgba(
-                        &cmyk,
-                        &mut raw,
-                        (w as usize) * (h as usize),
-                        r.icc_profile.as_deref(),
-                    )?;
+                    let img = r.decode_region_cmyk_rgba_cancellable(x, y, w, h, cancel)?;
                     self.cmyk_handled_by_wic = true;
-                    let img = RgbaImage::from_raw(w, h, raw).ok_or("PSD CMYK 输出尺寸错误")?;
                     if img.width() != out_w || img.height() != out_h {
                         return Ok(imageops::resize(
                             &img,
@@ -707,7 +778,12 @@ impl RegionDecoder {
                 }
             }
             Session::Pdf(p) => {
-                let _pdfium_guard = crate::decode::lock_pdfium();
+                let Some(_pdfium_guard) = crate::decode::lock_pdfium_cancellable(cancel) else {
+                    return Err("cancelled".into());
+                };
+                if cancel() {
+                    return Err("cancelled".into());
+                }
                 let out = p.decode_region([x, y, w, h], scale)?;
                 if cancel() {
                     return Err("cancelled".into());
@@ -751,6 +827,9 @@ impl RegionDecoder {
         max_edge: u32,
         cancel: &dyn Fn() -> bool,
     ) -> Result<(RgbaImage, f32), String> {
+        if matches!(self.session, Session::Pdf(_)) {
+            return self.decode_fit_pdf_cancellable(max_edge, cancel);
+        }
         if cancel() {
             return Err("cancelled".into());
         }
@@ -765,14 +844,44 @@ impl RegionDecoder {
                 let d = crate::psd_preview::decode_composite(path, Some(max_edge))?;
                 (*d.rgba).clone()
             }
-            Session::Pdf(p) => {
-                let _pdfium_guard = crate::decode::lock_pdfium();
-                p.render_fit(fit_w, fit_h)?
-            }
+            Session::Pdf(_) => unreachable!(),
             Session::Raster(r) => r.decode_fit(fit_w, fit_h)?,
         };
         if cancel() {
             return Err("cancelled".into());
+        }
+        let fit_scale = out_img.width() as f32 / self.logical_width.max(1) as f32;
+        Ok((out_img, fit_scale))
+    }
+
+    pub fn decode_fit_pdf_cancellable(
+        &mut self,
+        max_edge: u32,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<(RgbaImage, f32), String> {
+        if !matches!(self.session, Session::Pdf(_)) {
+            return self.decode_fit_cancellable(max_edge, cancel);
+        }
+        if cancel() {
+            return Err("已取消".into());
+        }
+        let max_edge = max_edge.max(1);
+        let long = self.logical_width.max(self.logical_height).max(1) as f32;
+        let fit_ratio = max_edge as f32 / long;
+        let fit_w = ((self.logical_width as f32) * fit_ratio).round().max(1.0) as u32;
+        let fit_h = ((self.logical_height as f32) * fit_ratio).round().max(1.0) as u32;
+        let Session::Pdf(p) = &mut self.session else {
+            unreachable!()
+        };
+        let Some(_pdfium_guard) = crate::decode::lock_pdfium_cancellable(cancel) else {
+            return Err("已取消".into());
+        };
+        if cancel() {
+            return Err("已取消".into());
+        }
+        let out_img = p.render_fit(fit_w, fit_h)?;
+        if cancel() {
+            return Err("已取消".into());
         }
         let fit_scale = out_img.width() as f32 / self.logical_width.max(1) as f32;
         Ok((out_img, fit_scale))
@@ -794,6 +903,9 @@ impl PdfSession {
         let _pdfium_guard = crate::decode::lock_pdfium();
         if tw <= 0 || th <= 0 || full_w <= 0 || full_h <= 0 {
             return Err("PDF 渲染尺寸无效".into());
+        }
+        if i64::from(tw) * i64::from(th) > 64_000_000 {
+            return Err("PDF 单次渲染尺寸超过像素预算".into());
         }
         let needed = (tw as usize) * (th as usize) * 4;
         if self.scratch.len() < needed {
@@ -904,9 +1016,19 @@ impl RasterSession {
         out_h: u32,
         cancel: &dyn Fn() -> bool,
     ) -> Result<RgbaImage, String> {
+        let [ox, oy, ow, oh] = rect;
+        if ox.checked_add(ow).is_none_or(|x2| x2 > self.raw_width)
+            || oy.checked_add(oh).is_none_or(|y2| y2 > self.raw_height)
+        {
+            return Err("WIC 逻辑区域越界".into());
+        }
         let (rx, ry, rw, rh) =
             oriented_region_to_raw(rect, self.raw_width, self.raw_height, self.orientation);
-        if rw == 0 || rh == 0 || rx + rw > self.raw_width || ry + rh > self.raw_height {
+        if rw == 0
+            || rh == 0
+            || rx.checked_add(rw).is_none_or(|x2| x2 > self.raw_width)
+            || ry.checked_add(rh).is_none_or(|y2| y2 > self.raw_height)
+        {
             return Err("WIC 原始区域越界".into());
         }
         let stride = (rw as usize).checked_mul(4).ok_or("stride 溢出")?;
@@ -974,6 +1096,13 @@ impl RasterSession {
         } else {
             let (rx, ry, rw, rh) =
                 oriented_region_to_raw(rect, self.raw_width, self.raw_height, self.orientation);
+            if rw == 0
+                || rh == 0
+                || rx.checked_add(rw).is_none_or(|x2| x2 > self.raw_width)
+                || ry.checked_add(rh).is_none_or(|y2| y2 > self.raw_height)
+            {
+                return Err("WIC 原始区域越界".into());
+            }
             let wic_rect = WICRect {
                 X: rx as i32,
                 Y: ry as i32,
@@ -1089,24 +1218,25 @@ fn oriented_region_to_raw(
     orientation: u16,
 ) -> (u32, u32, u32, u32) {
     let [x, y, width, height] = region;
+    let sub = |a: u32, b: u32| a.saturating_sub(b);
     match orientation {
-        2 => (raw_width - x - width, y, width, height),
+        2 => (sub(sub(raw_width, x), width), y, width, height),
         3 => (
-            raw_width - x - width,
-            raw_height - y - height,
+            sub(sub(raw_width, x), width),
+            sub(sub(raw_height, y), height),
             width,
             height,
         ),
-        4 => (x, raw_height - y - height, width, height),
+        4 => (x, sub(sub(raw_height, y), height), width, height),
         5 => (y, x, height, width),
-        6 => (y, raw_height - x - width, height, width),
+        6 => (y, sub(sub(raw_height, x), width), height, width),
         7 => (
-            raw_width - y - height,
-            raw_height - x - width,
+            sub(sub(raw_width, y), height),
+            sub(sub(raw_height, x), width),
             height,
             width,
         ),
-        8 => (raw_width - y - height, x, height, width),
+        8 => (sub(sub(raw_width, y), height), x, height, width),
         _ => (x, y, width, height),
     }
 }
@@ -1127,7 +1257,7 @@ mod live_tests {
             return;
         };
         let t = Instant::now();
-        let mut dec = RegionDecoder::open(&pdf_path, 0, None, 2200.0 / 2979.87, None).unwrap();
+        let mut dec = RegionDecoder::open(&pdf_path, 0, 2200.0 / 2979.87, None).unwrap();
         println!(
             "PDF open: {:.1}ms logical={:?}",
             t.elapsed().as_secs_f64() * 1000.0,
@@ -1175,7 +1305,7 @@ mod region_decoder_unit_tests {
             .save(&bmp_path)
             .unwrap();
 
-        let mut dec = RegionDecoder::open(&bmp_path, 0, None, 1.0, None).unwrap();
+        let mut dec = RegionDecoder::open(&bmp_path, 0, 1.0, None).unwrap();
         assert_eq!(dec.logical_size(), (64, 48));
         let left = dec
             .decode_region_cancellable([0, 0, 32, 48], 1.0, &|| false)
@@ -1214,7 +1344,7 @@ mod region_decoder_unit_tests {
         image::DynamicImage::ImageRgba8(tall)
             .save(&png_path)
             .unwrap();
-        let mut pdec = RegionDecoder::open(&png_path, 0, None, 1.0, None).unwrap();
+        let mut pdec = RegionDecoder::open(&png_path, 0, 1.0, None).unwrap();
         let reg = pdec
             .decode_region_cancellable([10, 200, 100, 500], 1.0, &|| false)
             .unwrap();
@@ -1278,7 +1408,7 @@ mod region_decoder_unit_tests {
 
         let orient = crate::exif_meta::exif_orientation(&jpg_path);
         assert_eq!(orient, 6);
-        let mut dec = RegionDecoder::open(&jpg_path, 0, None, 1.0, None).unwrap();
+        let mut dec = RegionDecoder::open(&jpg_path, 0, 1.0, None).unwrap();
         assert_eq!(dec.logical_size(), (32, 32));
         let r1 = dec.decode_region([0, 0, 16, 16], 1.0).unwrap();
         let full_oriented =

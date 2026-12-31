@@ -552,9 +552,11 @@ pub fn draw_settings_window(app: &mut KakaViewApp, ctx: &egui::Context) {
             });
             group_desc(ui, "Windows 的缩略图提取进程只加载机器级（HKLM）注册的处理器，启用/关闭需要管理员授权；关闭后会恢复原先的缩略图处理器（如 2345 看图王）。");
 
+            group_desc(ui, "逐个格式决定浏览文件夹时是否在 KakaView 内加载，以及是否加入右键「打开方式」；默认应用由你在系统设置页亲自确认。");
+
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(theme::space::S, theme::space::S);
-                if widgets::Button::new("设为默认看图器")
+                if widgets::Button::new("文件关联与打开方式")
                     .variant(widgets::ButtonVariant::Secondary)
                     .icon(Icon::Star)
                     .size(widgets::ButtonSize::Sm)
@@ -563,7 +565,6 @@ pub fn draw_settings_window(app: &mut KakaViewApp, ctx: &egui::Context) {
                 {
                     app.assoc_open = true;
                     app.settings_open = false;
-                    app.assoc_stats_cache = None;
                 }
                 if widgets::Button::new("Windows 默认应用设置")
                     .variant(widgets::ButtonVariant::Ghost)

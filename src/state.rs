@@ -1,4 +1,4 @@
-//! 查看器核心状态：列表、缓存、页面/图层、变换与动作。
+//! 查看器核心状态：列表、缓存、页面、变换与动作。
 use image::ImageDecoder as _;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -11,7 +11,7 @@ use eframe::egui::{
 
 use crate::browse::{self, BrowseFilter};
 use crate::config::{AppConfig, CanvasBg, ConfigSaver, SortOrder};
-use crate::decode::{self, DecodedImage as DecodedFull, FileKind, PsdLayerInfo};
+use crate::decode::{self, DecodedImage as DecodedFull, FileKind};
 use crate::file_ops::{self, ExportFormat};
 use crate::worker::{DecodePool, FileStamp, JobKey, JobOutput};
 
@@ -19,8 +19,6 @@ use crate::worker::{DecodePool, FileStamp, JobKey, JobOutput};
 pub struct ImageKey {
     pub path: PathBuf,
     pub page: usize,
-    pub layer: Option<usize>,
-    pub layer_set: Option<Vec<usize>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -34,7 +32,6 @@ pub struct CurrentImage {
     pub texture: TextureHandle,
     pub meta: crate::decode::FileMeta,
     pub kind: FileKind,
-    pub layers: Vec<PsdLayerInfo>,
     pub provisional: bool,
     pub logical_size: Option<(f32, f32)>,
 }
@@ -66,7 +63,6 @@ struct CachedImage {
     key: ImageKey,
     texture: TextureHandle,
     meta: crate::decode::FileMeta,
-    layers: Vec<PsdLayerInfo>,
     drag_preview: Arc<image::RgbaImage>,
 }
 
@@ -86,7 +82,6 @@ const THUMB_RETRY_DELAYS: [Duration; 3] = [
 const MAX_THUMB_FAILURES: usize = 256;
 const HI_RES_MIN_INTERVAL: Duration = Duration::from_millis(250);
 const MAX_THUMB_TEXTURES: usize = 256;
-const MAX_LAYER_THUMB_TEXTURES: usize = 96;
 /// 隔多久检查一次最近文件里有没有已经不在磁盘上的条目。
 const RECENTS_PRUNE_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -355,7 +350,6 @@ impl DirScanTracker {
 pub enum ThumbStripMode {
     Files,
     Pages,
-    Layers,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -411,12 +405,6 @@ pub struct ViewerState {
     navigation_dir: i8,
     pub page: usize,
     pub page_count: usize,
-    pub selected_layer: Option<usize>,
-    pub layers: Vec<PsdLayerInfo>,
-    /// PSD 图层页签：被用户勾选为可见的图层索引集合（空集表示显示合成图）
-    pub psd_checked_layers: std::collections::BTreeSet<usize>,
-    /// 非空时作为合成叠加查看的图层集合（优先于单图层 selected_layer）
-    pub psd_overlay_layers: Option<Vec<usize>>,
     pub goto_page_text: String,
     pub goto_page_open: bool,
     /// 多选文件路径集合（Ctrl/Shift 点击缩略图或 Ctrl+A 选择）
@@ -440,10 +428,6 @@ pub struct ViewerState {
     thumb_failures: HashMap<JobKey, Instant>,
     thumb_fail_counts: HashMap<JobKey, u8>,
     thumb_lru: VecDeque<ThumbKey>,
-    pub layer_thumb_textures: HashMap<(PathBuf, usize), Option<TextureHandle>>,
-    layer_thumb_lru: VecDeque<(PathBuf, usize)>,
-    /// 图层缩略图最近一次加载失败
-    layer_thumb_failed: HashSet<(PathBuf, usize)>,
     pub pdf_page_count_hint: HashMap<PathBuf, usize>,
     gif_frames: Vec<crate::decode::GifFrame>,
     pub gif_frame_idx: usize,
@@ -505,17 +489,17 @@ pub struct ViewerState {
     pub paste_counter: u64,
     pub pan_velocity: Vec2,
     pub engine: crate::view_engine::ViewEngine,
-    meta_light_tx: mpsc::Sender<(u64, PathBuf, usize, Option<usize>, Option<FileStamp>, Result<(crate::decode::FileMeta, Vec<crate::decode::PsdLayerInfo>, usize), String>)>,
-    meta_light_rx: mpsc::Receiver<(u64, PathBuf, usize, Option<usize>, Option<FileStamp>, Result<(crate::decode::FileMeta, Vec<crate::decode::PsdLayerInfo>, usize), String>)>,
-    meta_light_req_tx: Option<mpsc::Sender<(u64, PathBuf, usize, Option<usize>, FileKind, Option<egui::Context>)>>,
+    meta_light_tx: mpsc::Sender<(u64, PathBuf, usize, Option<FileStamp>, Result<(crate::decode::FileMeta, usize), String>)>,
+    meta_light_rx: mpsc::Receiver<(u64, PathBuf, usize, Option<FileStamp>, Result<(crate::decode::FileMeta, usize), String>)>,
+    meta_light_req_tx: Option<mpsc::Sender<(u64, PathBuf, usize, FileKind, Option<egui::Context>)>>,
     meta_light_worker: Option<std::thread::JoinHandle<()>>,
     meta_light_latest_seq: std::sync::Arc<std::sync::atomic::AtomicU64>,
     meta_light_seq: u64,
     meta_light_active_seq: u64,
-    meta_light_inflight: Option<(PathBuf, usize, Option<usize>)>,
+    meta_light_inflight: Option<(PathBuf, usize)>,
     pub lock_zoom: bool,
     pub birdseye_open: bool,
-    pub last_engine_sync: Option<(PathBuf, usize, Option<usize>)>,
+    pub last_engine_sync: Option<(PathBuf, usize)>,
     /// 本次左键按压是否已经判定为“平移”或“拎图”（手势一旦锁定，本次按压内不再切换）
     pub gesture_latched_pan: bool,
     pub gesture_latched_lift: bool,
@@ -547,9 +531,6 @@ pub struct ViewerState {
     pending_current_reload: HashSet<String>,
     undo_stack: VecDeque<UndoEntry>,
     selection_anchor: Option<usize>,
-    psd_checks_initialized: bool,
-    pub psd_collapsed_groups: std::collections::BTreeSet<usize>,
-    psd_collapse_initialized: bool,
     loading_retry_key: Option<ImageKey>,
     loading_retry_count: u8,
     cancelled_password_paths: HashSet<String>,
@@ -612,9 +593,6 @@ impl ViewerState {
             navigation_dir: 1,
             page: 0,
             page_count: 1,
-            selected_layer: None,
-            psd_checked_layers: std::collections::BTreeSet::new(),
-            psd_overlay_layers: None,
             goto_page_text: String::new(),
             goto_page_open: false,
             multi_selected: std::collections::HashSet::new(),
@@ -623,7 +601,6 @@ impl ViewerState {
             pending_delete_paths: Vec::new(),
             pending_delete_stamps: HashMap::new(),
             rotate_save_in_progress: false,
-            layers: Vec::new(),
             kind: None,
             meta: crate::decode::FileMeta::default(),
             view: None,
@@ -635,9 +612,6 @@ impl ViewerState {
             thumb_failures: HashMap::new(),
             thumb_fail_counts: HashMap::new(),
             thumb_lru: VecDeque::new(),
-            layer_thumb_textures: HashMap::new(),
-            layer_thumb_lru: VecDeque::new(),
-            layer_thumb_failed: HashSet::new(),
             pdf_page_count_hint: HashMap::new(),
             gif_frames: Vec::new(),
             gif_frame_idx: 0,
@@ -723,9 +697,6 @@ impl ViewerState {
             pending_current_reload: HashSet::new(),
             undo_stack: VecDeque::new(),
             selection_anchor: None,
-            psd_checks_initialized: false,
-            psd_collapsed_groups: std::collections::BTreeSet::new(),
-            psd_collapse_initialized: false,
             loading_retry_key: None,
             loading_retry_count: 0,
             cancelled_password_paths: HashSet::new(),
@@ -1394,7 +1365,7 @@ impl ViewerState {
         }
     }
 
-    /// 按路径清理缩略图/图层缩略图/失败记录/EXIF/引擎缓存与任务；不动其它路径或当前画面状态。
+    /// 按路径清理缩略图/失败记录/EXIF/引擎缓存与任务；不动其它路径或当前画面状态。
     fn invalidate_changed_path_caches(&mut self, path: &Path) {
         let nk = norm_key(path);
         self.pending_current_reload.remove(&nk);
@@ -1402,10 +1373,6 @@ impl ViewerState {
         self.thumb_dimensions.retain(|k, _| norm_key(&k.path) != nk);
         self.thumb_failed.retain(|k| norm_key(&k.path) != nk);
         self.thumb_lru.retain(|k| norm_key(&k.path) != nk);
-        self.layer_thumb_textures
-            .retain(|(lp, _), _| norm_key(lp) != nk);
-        self.layer_thumb_failed.retain(|(lp, _)| norm_key(lp) != nk);
-        self.layer_thumb_lru.retain(|(lp, _)| norm_key(lp) != nk);
         self.pdf_page_count_hint.retain(|lp, _| norm_key(lp) != nk);
         self.thumb_failures
             .retain(|k, _| !job_key_matches_path(k, &nk));
@@ -1425,8 +1392,8 @@ impl ViewerState {
         }
     }
 
-    /// 当前图被外部替换后的一次性重载：清主画面、旧动画/图层/页码残留与预取缓存，
-    /// 重置文件相关页码/图层选择/旋转（保留用户当前缩放/平移视图状态），只发起一次完整加载。
+    /// 当前图被外部替换后的一次性重载：清主画面、旧动画/页码残留与预取缓存，
+    /// 重置文件相关页码与旋转（保留用户当前缩放/平移视图状态），只发起一次完整加载。
     fn reload_current_after_external_change(&mut self) {
         self.invalidate_changed_path_caches_for_current();
         if let Some(path) = self.current_path() {
@@ -1454,16 +1421,6 @@ impl ViewerState {
         self.flip_v = false;
         self.gif_frames.clear();
         self.gif_frame_idx = 0;
-        self.layers.clear();
-        self.selected_layer = None;
-        self.psd_checked_layers.clear();
-        self.psd_checks_initialized = false;
-        self.psd_collapsed_groups.clear();
-        self.psd_collapse_initialized = false;
-        self.psd_overlay_layers = None;
-        self.layer_thumb_textures.clear();
-        self.layer_thumb_lru.clear();
-        self.layer_thumb_failed.clear();
         self.kind = self.current_path().map(decode::detect_kind);
         self.meta = crate::decode::FileMeta::default();
         self.page = 0;
@@ -1476,6 +1433,7 @@ impl ViewerState {
             self.thumb_mode = ThumbStripMode::Files;
         }
         self.engine.clear();
+        crate::region_decoder::clear_fallback_cache();
         self.last_engine_sync = None;
         self.meta_dirty = true;
         self.request_full_current();
@@ -1500,13 +1458,13 @@ impl ViewerState {
         self.thumb_failed
             .retain(|k| alive_keys.contains(&norm_key(&k.path)));
         self.thumb_failures.retain(|k, _| match k {
-            JobKey::Thumb { path, .. } | JobKey::LayerThumb { path, .. } => {
+            JobKey::Thumb { path, .. } => {
                 alive_keys.contains(&norm_key(path))
             }
             _ => true,
         });
         self.thumb_fail_counts.retain(|k, _| match k {
-            JobKey::Thumb { path, .. } | JobKey::LayerThumb { path, .. } => {
+            JobKey::Thumb { path, .. } => {
                 alive_keys.contains(&norm_key(path))
             }
             _ => true,
@@ -1525,16 +1483,19 @@ impl ViewerState {
         let keep_key = keep_path_key
             .map(str::to_string)
             .or_else(|| self.current_path().map(|p| norm_key(p)));
-        let filtered = if self.is_browse_filtered() {
+        let filtered = if self.is_browse_filtered() || !self.config.disabled_in_app_exts.is_empty() {
             self.all_files
                 .iter()
                 .filter(|path| {
-                    browse::matches_filter(
-                        path,
-                        &self.browse_filter,
-                        &self.search_query,
-                        &self.config,
-                    )
+                    (ext_enabled_for_path(&self.config, path)
+                        || keep_key.as_deref() == Some(norm_key(path).as_str()))
+                        && (!self.is_browse_filtered()
+                            || browse::matches_filter(
+                                path,
+                                &self.browse_filter,
+                                &self.search_query,
+                                &self.config,
+                            ))
                 })
                 .cloned()
                 .collect()
@@ -1804,25 +1765,25 @@ impl ViewerState {
         self.current_path().map(|p| ImageKey {
             path: p.to_path_buf(),
             page: self.page,
-            layer: self.selected_layer,
-            layer_set: self.psd_overlay_layers.clone(),
         })
     }
-
     pub fn open_target(&mut self, target: &Path) {
         if target.is_dir() {
             let dir = target.to_path_buf();
+            let cfg = self.config.clone();
             let scan_gen = self.dir_scan.mark_open_started();
             self.toast("正在读取文件夹…");
             self.spawn_dir_scan_task(DirScanMode::OpenFolder, scan_gen, move || {
-                match scan_dir_images(&dir) {
+                match scan_dir_images_filtered(&dir, &cfg) {
                     Ok(scanned) => scanned.into_outcome(),
                     Err(err) => DirScanOutcome::Err(err),
                 }
             });
         } else if target.is_file() {
+            let cfg = self.config.clone();
             let dir = target.parent().unwrap_or_else(|| Path::new("."));
             // 先让目标图片进入解码队列并绘制首帧，再后台枚举同目录文件。
+            // 显式指定打开的目标文件不受「本软件内」过滤影响，一定能打开。
             let target = target.to_path_buf();
             self.set_files(vec![target.clone()], 0);
             let scan_gen = self.dir_scan.mark_sibling_started(&target);
@@ -1832,8 +1793,29 @@ impl ViewerState {
                     target: target.clone(),
                 },
                 scan_gen,
-                move || match scan_dir_images(&dir) {
-                    Ok(scanned) => scanned.into_outcome(),
+                move || match scan_dir_images_filtered(&dir, &cfg) {
+                    Ok(scanned) => {
+                        let warning = scanned.partial_note();
+                        let mut files = scanned.files;
+                        if !files.iter().any(|p| norm_key(p) == norm_key(&target)) {
+                            files.push(target.clone());
+                            files.sort_by(|a, b| {
+                                natord::compare_ignore_case(
+                                    &a.to_string_lossy(),
+                                    &b.to_string_lossy(),
+                                )
+                            });
+                        }
+                        DirScanOutcome::Ok {
+                            scan: DirScanSnapshot {
+                                files,
+                                stamps: scanned.stamps,
+                            },
+                            retain: scanned.unreadable,
+                            retain_all_old: false,
+                            warning,
+                        }
+                    }
                     Err(err) => DirScanOutcome::Err(err),
                 },
             );
@@ -1842,6 +1824,11 @@ impl ViewerState {
         }
     }
 
+    /// 来自资源管理器双击、右键「打开方式」、拖入或命令行的文件入口。
+    /// 用户显式打开的文件始终正常在应用内打开；「本软件内」勾选只控制浏览文件夹时是否加载该格式。
+    pub fn open_external_paths(&mut self, paths: Vec<PathBuf>) {
+        self.open_paths(paths);
+    }
     pub fn open_paths(&mut self, paths: Vec<PathBuf>) {
         if paths.is_empty() {
             return;
@@ -1850,6 +1837,7 @@ impl ViewerState {
             self.open_target(&paths[0]);
             return;
         }
+        let cfg = self.config.clone();
         let scan_gen = self.dir_scan.mark_open_paths_started();
         self.toast("正在读取所选文件…");
         self.spawn_dir_scan_task(DirScanMode::OpenPaths, scan_gen, move || {
@@ -1858,7 +1846,7 @@ impl ViewerState {
             let mut warnings: Vec<String> = Vec::new();
             for p in &paths {
                 if p.is_dir() {
-                    match scan_dir_images(p) {
+                    match scan_dir_images_filtered(p, &cfg) {
                         Ok(scanned) => {
                             if let Some(note) = scanned.partial_note() {
                                 warnings.push(format!("{}：{note}", p.display()));
@@ -1870,7 +1858,7 @@ impl ViewerState {
                             warnings.push(err);
                         }
                     }
-                } else if decode::is_archive_or_folder_candidate(p) {
+                } else if p.is_file() && decode::is_archive_or_folder_candidate(p) {
                     expanded.push(p.clone());
                 } else if !p.exists() {
                     warnings.push(format!("路径不存在：{}", p.display()));
@@ -1988,16 +1976,7 @@ impl ViewerState {
         self.meta = crate::decode::FileMeta::default();
         self.view = None;
         self.gif_frames.clear();
-        self.layers.clear();
         self.thumb_mode = ThumbStripMode::Files;
-        self.selected_layer = None;
-        self.psd_checked_layers.clear();
-        self.psd_collapsed_groups.clear();
-        self.psd_collapse_initialized = false;
-        self.psd_overlay_layers = None;
-        self.layer_thumb_textures.clear();
-        self.layer_thumb_lru.clear();
-        self.layer_thumb_failed.clear();
         self.full_cache.clear();
         self.drag_preview = None;
         self.thumb_textures.clear();
@@ -2006,7 +1985,6 @@ impl ViewerState {
         self.thumb_failures.clear();
         self.thumb_fail_counts.clear();
         self.thumb_lru.clear();
-        crate::psd_layer_cache::clear_cache();
         self.pending_image = None;
         self.last_drawn_corners = None;
         self.raster_detail = None;
@@ -2024,9 +2002,7 @@ impl ViewerState {
             .path
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("webp"));
-        key.layer.is_none()
-            && key.layer_set.is_none()
-            && !is_webp
+        !is_webp
             && matches!(
                 kind,
                 FileKind::Raster | FileKind::Psd | FileKind::Pdf | FileKind::AiPdf | FileKind::Tiff
@@ -2044,10 +2020,7 @@ impl ViewerState {
         self.selection_anchor = Some(index);
         self.multi_selected.clear();
         self.goto_page_open = false;
-        if self.current_idx == Some(index)
-            && self.selected_layer.is_none()
-            && self.psd_overlay_layers.is_none()
-            && self.error.is_none()
+        if self.current_idx == Some(index) && self.error.is_none()
         {
             return;
         }
@@ -2057,16 +2030,10 @@ impl ViewerState {
         self.pdf_password_wrong = false;
         self.hi_res_last_req = None;
         self.hi_res_logical_size = None;
-        self.selected_layer = None;
-        self.psd_checked_layers.clear();
-        self.psd_checks_initialized = false;
-        self.psd_collapsed_groups.clear();
-        self.psd_collapse_initialized = false;
-        self.psd_overlay_layers = None;
         self.page = 0;
         self.reset_transform_for_new_file();
         self.begin_image_change();
-        // 立即清空上一张文件的元信息，防止新图解码完成前顶栏残留旧页数/尺寸/图层信息
+        // 立即清空上一张文件的元信息，防止新图解码完成前顶栏残留旧页数/尺寸信息
         self.meta = crate::decode::FileMeta::default();
         self.page_count = self
             .pdf_page_count_hint
@@ -2079,13 +2046,8 @@ impl ViewerState {
         let path = self.files[index].clone();
         let kind = decode::detect_kind(&path);
         if kind != FileKind::Psd {
-            crate::psd_layer_cache::clear_cache();
         }
         self.kind = Some(kind);
-        self.layers.clear();
-        self.layer_thumb_textures.clear();
-        self.layer_thumb_lru.clear();
-        self.layer_thumb_failed.clear();
         self.gif_frames.clear();
         self.gif_frame_idx = 0;
 
@@ -2115,27 +2077,6 @@ impl ViewerState {
         self.page = new_page;
         self.hi_res_last_req = None;
         self.hi_res_logical_size = None;
-        self.selected_layer = None;
-        self.psd_checked_layers.clear();
-        self.psd_checks_initialized = false;
-        self.psd_collapsed_groups.clear();
-        self.psd_collapse_initialized = false;
-        self.psd_overlay_layers = None;
-        self.reset_transform_for_new_file();
-        self.begin_image_change();
-        self.error = None;
-        self.request_full_current();
-    }
-
-    pub fn select_psd_layer(&mut self, layer_index: Option<usize>) {
-        let had_overlay = self.psd_overlay_layers.is_some();
-        self.psd_checked_layers.clear();
-        self.psd_checks_initialized = false;
-        self.psd_overlay_layers = None;
-        if self.selected_layer == layer_index && !had_overlay {
-            return;
-        }
-        self.selected_layer = layer_index;
         self.reset_transform_for_new_file();
         self.begin_image_change();
         self.error = None;
@@ -2153,7 +2094,7 @@ impl ViewerState {
         let Some(cur_path) = self.current_path() else {
             return;
         };
-        if !self.engine.is_key_active(cur_path, self.page, self.selected_layer) {
+        if !self.engine.is_key_active(cur_path, self.page) {
             return;
         }
         if let Some(pc) = self.engine.current_page_count()
@@ -2576,6 +2517,7 @@ impl ViewerState {
         self.hi_res_last_req = None;
         self.meta_light_inflight = None;
         self.engine.clear();
+        crate::region_decoder::clear_fallback_cache();
         self.last_engine_sync = None;
         self.hud_last_action = None;
         self.loading_since = Instant::now();
@@ -2588,15 +2530,13 @@ impl ViewerState {
             return;
         };
         let page = self.page;
-        let layer = self.selected_layer;
-        let key = (path.clone(), page, layer);
+        let key = (path.clone(), page);
         if self.last_engine_sync.as_ref() == Some(&key) {
             return;
         }
         let kind = self.kind.unwrap_or_else(|| decode::detect_kind(&path));
-        let image_key = ImageKey { path: path.clone(), page, layer, layer_set: self.psd_overlay_layers.clone() };
-        if self.is_engine_managed_key(&image_key, kind) {
-            self.engine.open(ctx, &path, page, layer, kind, None);
+        if self.is_engine_managed_key(&ImageKey { path: path.clone(), page }, kind) {
+            self.engine.open(ctx, &path, page, kind, None);
             self.last_engine_sync = Some(key);
             self.raster_detail = None;
             self.raster_detail_failed = None;
@@ -2608,13 +2548,7 @@ impl ViewerState {
     }
 
     fn prefetch_adjacent(&mut self) {
-        if self.psd_overlay_layers.is_some() {
-            return;
-        }
         let Some(current) = self.current_image_key() else { return };
-        if current.layer.is_some() {
-            return;
-        }
         let kind = self.kind.unwrap_or_else(|| decode::detect_kind(&current.path));
         if self.is_engine_managed_key(&current, kind) {
             return;
@@ -2663,8 +2597,6 @@ impl ViewerState {
         self.pool.submit_prefetch(JobKey::Full {
             path: target.path,
             page: target.page,
-            layer: None,
-            pub_layers: None,
         });
     }
 
@@ -2693,7 +2625,6 @@ impl ViewerState {
                     u64,
                     PathBuf,
                     usize,
-                    Option<usize>,
                     FileKind,
                     Option<egui::Context>,
                 )>();
@@ -2706,20 +2637,23 @@ impl ViewerState {
                             while let Ok(next) = req_rx.try_recv() {
                                 req = next;
                             }
-                            let (seq, path, page, layer, kind, ctx) = req;
+                            let (seq, path, page, kind, ctx) = req;
                             let cancelled =
                                 || latest.load(std::sync::atomic::Ordering::Relaxed) != seq;
                             if cancelled() {
                                 continue;
                             }
                             let stamp = crate::worker::file_stamp(&path);
-                            let res = crate::view_engine::read_lightweight_meta_cancellable(
-                                &path, page, kind, &cancelled,
-                            );
+                            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                crate::view_engine::read_lightweight_meta_cancellable(
+                                    &path, page, kind, &cancelled,
+                                )
+                            }))
+                            .unwrap_or_else(|_| Err("元信息读取异常".into()));
                             if cancelled() {
                                 continue;
                             }
-                            if tx.send((seq, path, page, layer, stamp, res)).is_err() {
+                            if tx.send((seq, path, page, stamp, res)).is_err() {
                                 break;
                             }
                             if let Some(c) = ctx {
@@ -2743,13 +2677,12 @@ impl ViewerState {
                     seq,
                     key.path.clone(),
                     key.page,
-                    key.layer,
                     cur_kind,
                     self.ui_ctx.clone(),
                 )).is_ok()
             {
                 self.meta_light_active_seq = seq;
-                self.meta_light_inflight = Some((key.path.clone(), key.page, key.layer));
+                self.meta_light_inflight = Some((key.path.clone(), key.page));
             }
             if self.thumb_open {
                 self.submit_thumb_job(&key.path, key.page, 1);
@@ -2759,19 +2692,12 @@ impl ViewerState {
         let job = JobKey::Full {
             path: key.path.clone(),
             page: key.page,
-            layer: key.layer,
-            pub_layers: key.layer_set.clone(),
         };
         self.pool.retain_current_full(Some(&job));
 
         self.loading = true;
-        if key.layer_set.is_none()
-            && let Some(pos) = self.full_cache.iter().position(|entry| entry.key == key)
-        {
+        if let Some(pos) = self.full_cache.iter().position(|entry| entry.key == key) {
             let entry = self.full_cache.remove(pos).unwrap();
-            if !entry.layers.is_empty() {
-                self.layers = entry.layers.clone();
-            }
             let kind = self.kind.unwrap_or_else(|| decode::detect_kind(&key.path));
             self.drag_preview = Some(entry.drag_preview.clone());
             self.install_current_texture(
@@ -2787,39 +2713,30 @@ impl ViewerState {
             return;
         }
 
-        // If this image was already visible in a thumbnail strip, put that GPU
-        // texture on the canvas immediately while the full decode continues.
-        if key.layer.is_none() {
-            let kind = self.kind.unwrap_or_else(|| decode::detect_kind(&key.path));
-            let thumb_key = ThumbKey {
-                path: key.path.clone(),
-                page: key.page,
-            };
-            if key.layer_set.is_none()
-                && let Some(tex) = self
-                    .thumb_textures
-                    .get(&thumb_key)
-                    .and_then(|entry| entry.as_ref())
-                    .cloned()
-            {
-                let (width, height) = self
-                    .thumb_dimensions
-                    .get(&thumb_key)
-                    .copied()
-                    .unwrap_or((tex.size()[0] as u32, tex.size()[1] as u32));
-                let mut meta = crate::decode::FileMeta::default();
-                meta.width = width;
-                meta.height = height;
-                self.install_current_texture(key.clone(), tex, kind, meta, true);
-            }
-            // EPS / 老版 AI 的 Thumb 同样要跑一遍 Ghostscript 整张解析，会和 Full 抢 CPU
-            // 并干扰出图，因此只发 Full；PSD 合成与图层组合同理避免重复整图解码。
-            if kind != FileKind::Psd
-                && !matches!(kind, FileKind::AiEps | FileKind::Eps)
-                && key.layer_set.is_none()
-            {
-                self.submit_thumb_job(&key.path, key.page, 1);
-            }
+        // 若缩略图已在内存，先上屏作为临时预览，完整图随后替换。
+        let kind = self.kind.unwrap_or_else(|| decode::detect_kind(&key.path));
+        let thumb_key = ThumbKey {
+            path: key.path.clone(),
+            page: key.page,
+        };
+        if let Some(tex) = self
+            .thumb_textures
+            .get(&thumb_key)
+            .and_then(|entry| entry.as_ref())
+            .cloned()
+        {
+            let (width, height) = self
+                .thumb_dimensions
+                .get(&thumb_key)
+                .copied()
+                .unwrap_or((tex.size()[0] as u32, tex.size()[1] as u32));
+            let mut meta = crate::decode::FileMeta::default();
+            meta.width = width;
+            meta.height = height;
+            self.install_current_texture(key.clone(), tex, kind, meta, true);
+        }
+        if !matches!(kind, FileKind::Psd | FileKind::AiEps | FileKind::Eps) {
+            self.submit_thumb_job(&key.path, key.page, 1);
         }
 
         self.pool.submit(job, 0);
@@ -2843,7 +2760,7 @@ impl ViewerState {
         }
         if self
             .pool
-            .has_pending_full(&key.path, key.page, key.layer, key.layer_set.as_deref())
+            .has_pending_full(&key.path, key.page)
         {
             self.loading_since = Instant::now();
             return;
@@ -2864,9 +2781,18 @@ impl ViewerState {
     }
 
     fn release_path_resources(&mut self, path: &Path) {
+        if self
+            .engine
+            .current_key()
+            .is_some_and(|(p, _)| p == path)
+        {
+            self.engine.clear();
+            if self.last_engine_sync.as_ref().is_some_and(|(p, _)| p == path) {
+                self.last_engine_sync = None;
+            }
+        }
         self.engine.release_path_caches(path);
         crate::png_stream::release_path(path);
-        crate::psd_layer_cache::release_path(path);
         let norm = norm_key(path);
         self.full_cache.retain(|c| norm_key(&c.key.path) != norm);
     }
@@ -2919,7 +2845,7 @@ impl ViewerState {
         }
         let mut logical_size = logical_size;
         if matches!(kind, FileKind::Pdf | FileKind::AiPdf)
-            && self.engine.is_key_active(&key.path, key.page, key.layer)
+            && self.engine.is_key_active(&key.path, key.page)
         {
             if let Some((lw, lh)) = self.engine.logical_size() {
                 logical_size = Some((lw as f32, lh as f32));
@@ -2930,7 +2856,6 @@ impl ViewerState {
             texture: tex,
             meta: if provisional { meta } else { self.meta.clone() },
             kind,
-            layers: self.layers.clone(),
             provisional,
             logical_size,
         });
@@ -2947,12 +2872,26 @@ impl ViewerState {
         self.engine.poll(ctx);
         self.drain_lightweight_meta();
         self.sync_engine_page_count();
+        if let Some((lw, lh)) = self.engine.logical_size()
+            && self.engine.fit_texture().is_some()
+            && let Some(cur_path) = self.current_path()
+            && self.engine.is_key_active(cur_path, self.page)
+            && (self.meta.width != lw || self.meta.height != lh)
+        {
+            self.meta.width = lw;
+            self.meta.height = lh;
+            if let Some(view) = self.view.as_mut() {
+                view.meta.width = lw;
+                view.meta.height = lh;
+                view.logical_size = Some((lw as f32, lh as f32));
+            }
+        }
 
         // 新引擎 fit 底图一到就挂到 view，供画布外框、鹰眼与导出参考使用（不解码额外大图）
         if self.engine.is_ready_or_active() {
             if let Some((lw, lh)) = self.engine.logical_size() {
                 if let Some(cur_key) = self.current_image_key() {
-                    if self.engine.is_key_active(&cur_key.path, cur_key.page, cur_key.layer) {
+                    if self.engine.is_key_active(&cur_key.path, cur_key.page) {
                         let fit_tex = self.engine.fit_texture();
                         let need_install = match (&self.view, &fit_tex) {
                             (None, Some(_)) => true,
@@ -2993,7 +2932,7 @@ impl ViewerState {
         }
 
         let current_is_engine_key = self.current_image_key().is_some_and(|ck| {
-            self.engine.is_key_active(&ck.path, ck.page, ck.layer)
+            self.engine.is_key_active(&ck.path, ck.page)
         });
         if current_is_engine_key {
             if self.engine.is_ready() {
@@ -3070,43 +3009,34 @@ impl ViewerState {
     }
 
     fn drain_lightweight_meta(&mut self) {
-        while let Ok((seq, path, page, layer, stamp, res)) = self.meta_light_rx.try_recv() {
+        while let Ok((seq, path, page, stamp, res)) = self.meta_light_rx.try_recv() {
             if seq != self.meta_light_active_seq {
                 continue;
             }
-            if self.meta_light_inflight.as_ref() == Some(&(path.clone(), page, layer)) {
+            if self.meta_light_inflight.as_ref() == Some(&(path.clone(), page)) {
                 self.meta_light_inflight = None;
             }
             self.meta_light_active_seq = 0;
             if !self.stamp_matches_accepted(&path, stamp) {
                 continue;
             }
-            let still_current = self.current_path().is_some_and(|p| p == path)
-                && self.page == page
-                && self.selected_layer == layer;
-            if !still_current {
+            if self.current_path() != Some(path.as_path()) || self.page != page {
                 continue;
             }
             match res {
-                Ok((meta, layers, pc)) => {
-                    if self.meta.width > 0
+                Ok((meta, pc)) => {
+                    if !(self.meta.width > 0
                         && self.meta.width != meta.width
-                        && matches!(self.kind, Some(FileKind::Pdf | FileKind::AiPdf))
+                        && matches!(self.kind, Some(FileKind::Pdf | FileKind::AiPdf)))
                     {
-                        // 使用引擎一致的逻辑尺寸坐标系
-                    } else {
                         self.meta = meta;
                     }
-                    if !layers.is_empty() || self.kind == Some(FileKind::Psd) {
-                        self.layers = layers;
-                    }
-                    self.sync_default_psd_checks();
                     let kind_supports_pages = self
                         .kind
                         .unwrap_or_else(|| decode::detect_kind(&path))
                         .supports_pages();
                     if kind_supports_pages {
-                        let engine_count = self.engine.is_key_active(&path, page, layer)
+                        let engine_count = self.engine.is_key_active(&path, page)
                             .then(|| self.engine.current_page_count())
                             .flatten();
                         self.record_page_count(path, engine_count.unwrap_or(pc));
@@ -3130,17 +3060,6 @@ impl ViewerState {
                             self.pdf_password_attempted = false;
                             self.error = None;
                         }
-                    } else {
-                        // 轻量读取失败时回退完整解码，确保特殊格式也能打开
-                        let job = JobKey::Full {
-                            path: path.clone(),
-                            page,
-                            layer,
-                            pub_layers: self.psd_overlay_layers.clone(),
-                        };
-                        self.pool.submit(job, 0);
-                        self.loading = true;
-                        self.loading_since = Instant::now();
                     }
                 }
             }
@@ -3257,7 +3176,20 @@ impl ViewerState {
         self.pdf_password_attempted = true;
         self.error = None;
         self.release_path_resources(&path);
+        self.engine.clear();
+        self.last_engine_sync = None;
+        self.view = None;
+        self.meta_light_inflight = None;
+        self.meta_light_seq = self.meta_light_seq.wrapping_add(1).max(1);
+        self.meta_light_latest_seq.store(
+            self.meta_light_seq,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        self.meta_light_active_seq = 0;
+        // 在后台释放共享 PDF 解码器（不在 UI 线程阻塞等 PDFium 锁），旧密码打开的实例绝不会被复用。
+        std::thread::spawn(|| crate::view_engine::release_shared_pdf_decoder_blocking());
         self.request_full_current();
+        self.sync_engine_for_current_now();
     }
 
     pub fn drain_results(&mut self, ctx: &egui::Context) {
@@ -3309,8 +3241,7 @@ impl ViewerState {
             } = out;
             if !provisional
                 && let JobKey::Full { path, .. }
-                | JobKey::Thumb { path, .. }
-                | JobKey::LayerThumb { path, .. } = &output_key
+                | JobKey::Thumb { path, .. } = &output_key
                 && !self.stamp_matches_accepted(path, source_stamp)
             {
                 if matches!(&output_key, JobKey::Full { .. })
@@ -3322,12 +3253,10 @@ impl ViewerState {
                 continue;
             }
             match output_key {
-                JobKey::Full { path, page, layer, pub_layers } => {
+                JobKey::Full { path, page } => {
                     let key = ImageKey {
                         path: path.clone(),
                         page,
-                        layer,
-                        layer_set: pub_layers,
                     };
                     let is_current = self.current_image_key().as_ref() == Some(&key);
                     if prefetch && !is_current {
@@ -3347,7 +3276,6 @@ impl ViewerState {
                                     key,
                                     texture: tex,
                                     meta: decoded.meta,
-                                    layers: decoded.layers,
                                     drag_preview,
                                 });
                             }
@@ -3392,7 +3320,6 @@ impl ViewerState {
                                     key: key.clone(),
                                     texture: tex.clone(),
                                     meta: decoded.meta.clone(),
-                                    layers: decoded.layers.clone(),
                                     drag_preview,
                                 });
                             }
@@ -3400,13 +3327,6 @@ impl ViewerState {
                                 self.meta = decoded.meta.clone();
                                 self.kind = Some(decoded.kind);
                                 self.page_count = decoded.meta.page_count.max(1);
-                                if decoded.kind == FileKind::Psd {
-                                    // 只有整文件（layer == None）解码才带完整图层树；单图层结果 layers 为空，绝不可覆盖列表
-                                    if layer.is_none() && !decoded.layers.is_empty() {
-                                        self.layers = decoded.layers.clone();
-                                    }
-                                    self.sync_default_psd_checks();
-                                }
                                 self.gif_frames = std::mem::take(&mut decoded.gif_frames);
                                 self.gif_frame_idx = 0;
                                 self.gif_last_advance = Instant::now();
@@ -3493,15 +3413,13 @@ impl ViewerState {
                                 let preview_is_better = self.view.as_ref().is_some_and(|view| {
                                     view.key.path == path
                                         && view.key.page == page
-                                        && view.key.layer.is_none()
-                                        && view.key.layer_set.is_none()
                                         && view.provisional
                                         && view.texture.size()[0].max(view.texture.size()[1])
                                             >= tex.size()[0].max(tex.size()[1])
                                 });
                                 let engine_drawing =
                                     self.current_image_key().as_ref().is_some_and(|ck| {
-                                        self.engine.is_key_active(&ck.path, ck.page, ck.layer)
+                                        self.engine.is_key_active(&ck.path, ck.page)
                                             && self.engine.is_ready()
                                     });
                                 let show_as_preview = !engine_drawing
@@ -3509,8 +3427,6 @@ impl ViewerState {
                                     && self.current_image_key().is_some_and(|key| {
                                         key.path == path
                                             && key.page == page
-                                            && key.layer.is_none()
-                                            && key.layer_set.is_none()
                                     })
                                     && self
                                         .view
@@ -3565,7 +3481,7 @@ impl ViewerState {
                                     let key = ImageKey {
                                         path: path.clone(),
                                         page,
-                                        layer: None, layer_set: None };
+                                    };
                                     let kind =
                                         self.kind.unwrap_or_else(|| decode::detect_kind(&path));
                                     let mut meta = crate::decode::FileMeta::default();
@@ -3593,89 +3509,10 @@ impl ViewerState {
                         }
                     }
                 }
-                JobKey::LayerThumb { path, layer } => {
-                    let tkey = (path.clone(), layer);
-                    if self.current_path() == Some(path.as_path())
-                        && self
-                            .layer_thumb_textures
-                            .get(&tkey)
-                            .map(|v| v.is_none())
-                            .unwrap_or(false)
-                    {
-                        match result {
-                            Ok(decoded) => {
-                                let tex = upload_color_image(
-                                    ctx,
-                                    color_image.unwrap_or_else(|| to_color_image(&decoded.rgba)),
-                                    &format!("layer-{}-{}", path.to_string_lossy(), layer),
-                                );
-                                self.layer_thumb_failed.remove(&tkey);
-                                self.thumb_failures.remove(&JobKey::LayerThumb {
-                                    path: path.clone(),
-                                    layer,
-                                });
-                                self.thumb_fail_counts.remove(&JobKey::LayerThumb {
-                                    path: path.clone(),
-                                    layer,
-                                });
-                                self.layer_thumb_textures.insert(tkey.clone(), Some(tex));
-                                self.layer_thumb_lru.retain(|key| key != &tkey);
-                                self.layer_thumb_lru.push_back(tkey);
-                                while self.layer_thumb_lru.len() > MAX_LAYER_THUMB_TEXTURES {
-                                    let Some(old) = self.layer_thumb_lru.pop_front() else {
-                                        break;
-                                    };
-                                    self.layer_thumb_textures.remove(&old);
-                                    self.layer_thumb_failed.remove(&old);
-                                }
-                            }
-                            Err(_) => {
-                                self.record_thumb_failure(JobKey::LayerThumb {
-                                    path: path.clone(),
-                                    layer,
-                                });
-                                self.layer_thumb_failed.insert(tkey.clone());
-                                self.layer_thumb_textures.remove(&tkey);
-                                while self.layer_thumb_failed.len() > MAX_THUMB_FAILURES {
-                                    let Some(old) = self.layer_thumb_failed.iter().next().cloned()
-                                    else {
-                                        break;
-                                    };
-                                    self.layer_thumb_failed.remove(&old);
-                                }
-                            }
-                        }
-                    }
-                }
             }
         }
         self.tick_loading_watchdog();
         self.sync_engine_page_count();
-    }
-
-    /// 查询当前文件的「原图合成」缩略图纹理（与当前查看的单图层纹理隔离，不随图层切换改变）
-    pub fn composite_thumb_texture(&mut self) -> Option<TextureHandle> {
-        let path = self.current_path()?.to_path_buf();
-        if self
-            .thumb_textures
-            .get(&ThumbKey {
-                path: path.clone(),
-                page: 0,
-            })
-            .and_then(|v| v.as_ref())
-            .is_some()
-        {
-            return self
-                .thumb_textures
-                .get(&ThumbKey {
-                    path: path.clone(),
-                    page: 0,
-                })
-                .and_then(|v| v.as_ref())
-                .cloned();
-        }
-        self.submit_thumb_job(&path, 0, 2);
-        None
     }
 
     fn cache_full_texture(&mut self, entry: CachedImage) {
@@ -3799,48 +3636,6 @@ impl ViewerState {
         self.submit_thumb_job_inner(path, page, 1, true);
     }
 
-    /// 图层缩略图手动重试。
-    pub fn retry_layer_thumb_job(&mut self, path: &Path, layer: usize) {
-        let tkey = (path.to_path_buf(), layer);
-        let job_key = JobKey::LayerThumb {
-            path: path.to_path_buf(),
-            layer,
-        };
-        self.thumb_failures.remove(&job_key);
-        self.thumb_fail_counts.remove(&job_key);
-        self.layer_thumb_failed.remove(&tkey);
-        self.layer_thumb_textures.insert(tkey, None);
-        self.pool.submit(job_key, 1);
-    }
-
-    /// 请求可见图层的缩略图，直接复用已上传的纹理。
-    pub fn layer_thumb_texture(&mut self, path: &Path, layer: usize) -> Option<TextureHandle> {
-        let tkey = (path.to_path_buf(), layer);
-        if let Some(Some(texture)) = self.layer_thumb_textures.get(&tkey) {
-            let texture = texture.clone();
-            self.layer_thumb_lru.retain(|key| key != &tkey);
-            self.layer_thumb_lru.push_back(tkey);
-            return Some(texture);
-        }
-        let job_key = JobKey::LayerThumb {
-            path: tkey.0.clone(),
-            layer,
-        };
-        if self.pool.is_inflight(&job_key) {
-            return None;
-        }
-        if self.thumb_backoff_active(&job_key) || self.thumb_auto_retry_blocked(&job_key) {
-            self.layer_thumb_failed.insert(tkey.clone());
-            self.layer_thumb_textures.remove(&tkey);
-            return None;
-        }
-        self.thumb_failures.remove(&job_key);
-        self.layer_thumb_failed.remove(&tkey);
-        self.layer_thumb_textures.insert(tkey, None);
-        self.pool.submit(job_key, 3);
-        None
-    }
-
     pub fn touch_thumb(&mut self, path: &Path, page: usize) {
         let key = ThumbKey {
             path: path.to_path_buf(),
@@ -3879,12 +3674,6 @@ impl ViewerState {
         };
         self.thumb_textures.get(&key).is_some_and(|v| v.is_none())
             && self.thumb_failed.contains(&key)
-    }
-
-    /// 图层缩略图是否"加载失败"（区别于"尚未加载"）。
-    pub fn layer_thumb_failed(&self, path: &Path, layer: usize) -> bool {
-        let tkey = (path.to_path_buf(), layer);
-        self.layer_thumb_failed.contains(&tkey)
     }
 
     /// 当前画面的 CPU 小图（用于柔焦色晕背景，无需回读 GPU 纹理）
@@ -4144,13 +3933,11 @@ impl ViewerState {
             self.gif_last_advance = Instant::now();
             self.gif_frame_idx = (self.gif_frame_idx + 1) % self.gif_frames.len();
             if let Some(cur) = &mut self.view {
-                if cur.key.layer.is_none() {
-                    let img = &self.gif_frames[self.gif_frame_idx].image;
-                    cur.texture.set(to_color_image(img), TextureOptions::LINEAR);
-                    self.meta.width = img.width();
-                    self.meta.height = img.height();
-                    ctx.request_repaint();
-                }
+                let img = &self.gif_frames[self.gif_frame_idx].image;
+                cur.texture.set(to_color_image(img), TextureOptions::LINEAR);
+                self.meta.width = img.width();
+                self.meta.height = img.height();
+                ctx.request_repaint();
             }
         }
         let next = &self.gif_frames[self.gif_frame_idx];
@@ -4247,7 +4034,7 @@ impl ViewerState {
         self.sync_engine_for_current(ui.ctx());
         self.engine.poll(ui.ctx());
         let engine_for_current = self.current_image_key().is_some_and(|ck| {
-            self.engine.is_key_active(&ck.path, ck.page, ck.layer)
+            self.engine.is_key_active(&ck.path, ck.page)
         });
         let checker = self.canvas_bg == CanvasBg::Checkerboard;
         let engine_handled = engine_for_current
@@ -4318,7 +4105,6 @@ impl ViewerState {
             .filter(|view| {
                 !view.provisional
                     && matches!(view.kind, FileKind::Raster | FileKind::Tiff)
-                    && view.key.layer.is_none()
             })
             .map(|view| {
                 let [preview_width, preview_height] = view.texture.size();
@@ -4484,7 +4270,6 @@ impl ViewerState {
     pub fn trigger_file_drag(&mut self, path: &Path) -> Result<bool, String> {
         let source = crate::platform::DragPixelSource {
             page: self.page,
-            layer: self.selected_layer,
             angle: (self.target_angle_deg.round() as i32).rem_euclid(360),
             flip_h: self.flip_h,
             flip_v: self.flip_v,
@@ -4496,13 +4281,11 @@ impl ViewerState {
         &mut self,
         path: &Path,
         page: usize,
-        layer: Option<usize>,
     ) -> Result<bool, String> {
         self.run_drag(
             path,
             crate::platform::DragPixelSource {
                 page,
-                layer,
                 ..Default::default()
             },
             None,
@@ -4545,7 +4328,6 @@ impl ViewerState {
             return;
         };
         let page = self.page;
-        let layer = self.selected_layer;
         let anim_frame = self.current_animation_frame();
         let angle = ((self.target_angle_deg.round() as i32) % 360 + 360) % 360;
         let fh = self.flip_h;
@@ -4557,7 +4339,7 @@ impl ViewerState {
             let decoded = if let Some(frame) = anim_frame {
                 Ok(frame.as_ref().clone())
             } else {
-                decode::decode_for_clipboard(&path, page, layer).map(|d| d.rgba.as_ref().clone())
+                decode::decode_for_clipboard(&path, page).map(|d| d.rgba.as_ref().clone())
             };
             let result = decoded.and_then(|rgba| {
                 let mut img = transform_image(&rgba, angle, fh, fv);
@@ -4610,8 +4392,6 @@ impl ViewerState {
         };
         let target = ensure_extension(target, ext);
         let page = self.page;
-        let layer = self.selected_layer;
-        let layer_set = self.psd_overlay_layers.clone();
         let kind = self.kind.unwrap_or_else(|| decode::detect_kind(&path));
         let anim_frame = self.current_animation_frame();
         let angle = ((self.target_angle_deg.round() as i32) % 360 + 360) % 360;
@@ -4623,7 +4403,7 @@ impl ViewerState {
         let tx = self.export_done_tx.clone();
         let ctx = self.ui_ctx.clone();
         std::thread::spawn(move || {
-            let decoded = decode_export_rgba_source(&path, page, kind, layer, layer_set, anim_frame);
+            let decoded = decode_export_rgba_source(&path, page, kind, anim_frame);
             let event = match decoded {
                 Ok(rgba) => {
                     let flat = if matches!(format, ExportFormat::Jpeg { .. }) {
@@ -4733,8 +4513,6 @@ impl ViewerState {
             return;
         };
         let page = self.page;
-        let layer = self.selected_layer;
-        let layer_set = self.psd_overlay_layers.clone();
         let kind = self.kind.unwrap_or_else(|| decode::detect_kind(&path));
         let anim_frame = self.current_animation_frame();
         let angle = ((self.target_angle_deg.round() as i32) % 360 + 360) % 360;
@@ -4747,7 +4525,7 @@ impl ViewerState {
         let tx = self.export_done_tx.clone();
         let ctx = self.ui_ctx.clone();
         std::thread::spawn(move || {
-            let decoded = decode_export_rgba_source(&path, page, kind, layer, layer_set, anim_frame);
+            let decoded = decode_export_rgba_source(&path, page, kind, anim_frame);
             let event = match decoded {
                 Ok(rgba) => {
                     let img = transform_image(&rgba, angle, fh, fv);
@@ -5695,7 +5473,7 @@ impl ViewerState {
             for (i, src) in targets.iter().enumerate() {
                 let label = src.file_name().unwrap_or_default().to_string_lossy().to_string();
                 let kind = decode::detect_kind(src);
-                let decoded = decode_export_rgba_source(src, 0, kind, None, None, None);
+                let decoded = decode_export_rgba_source(src, 0, kind, None);
                 let item_result = decoded.and_then(|rgba| {
                     let stem = src.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "export".into());
                     let dst = next_available_export_path(&out_dir, &stem, "png", src)
@@ -5737,10 +5515,11 @@ impl ViewerState {
             return;
         };
         let dir_for_worker = dir.clone();
+        let cfg = self.config.clone();
         self.spawn_dir_scan_task(
             DirScanMode::RefreshDirectory { dir },
             scan_gen,
-            move || match scan_dir_images(&dir_for_worker) {
+            move || match scan_dir_images_filtered(&dir_for_worker, &cfg) {
                 Ok(scanned) => scanned.into_outcome(),
                 Err(err) => DirScanOutcome::Err(err),
             },
@@ -5769,146 +5548,6 @@ impl ViewerState {
         };
         let scan_gen = self.dir_scan.mark_refresh_started(&dir);
         Some((scan_gen, dir))
-    }
-
-    pub fn toggle_layer_checked(&mut self, layer_index: usize) {
-        if !self.psd_checks_initialized {
-            self.psd_checked_layers = default_visible_pixel_layers(&self.layers);
-            self.psd_checks_initialized = true;
-        }
-        if !self.psd_checked_layers.insert(layer_index) {
-            self.psd_checked_layers.remove(&layer_index);
-        }
-        self.apply_psd_checked_overlay();
-    }
-
-    pub fn set_all_layers_checked(&mut self, checked: bool) {
-        if checked {
-            let all: Vec<usize> = self
-                .layers
-                .iter()
-                .filter(|l| !l.is_group)
-                .map(|l| l.index)
-                .collect();
-            self.psd_checked_layers = all.into_iter().collect();
-            self.psd_checks_initialized = true;
-            self.apply_psd_checked_overlay();
-        } else {
-            self.psd_checked_layers.clear();
-            self.psd_checks_initialized = false;
-            self.psd_overlay_layers = None;
-            self.selected_layer = None;
-            self.reset_transform_for_new_file();
-            self.begin_image_change();
-            self.error = None;
-            self.request_full_current();
-        }
-    }
-
-    pub fn ensure_psd_collapse_initialized(&mut self) {
-        self.sync_default_psd_collapse();
-    }
-
-    fn sync_default_psd_collapse(&mut self) {
-        if !self.psd_collapse_initialized && !self.layers.is_empty() {
-            self.psd_collapsed_groups = self
-                .layers
-                .iter()
-                .filter(|l| l.is_group && l.collapsed_by_default)
-                .map(|l| l.index)
-                .collect();
-            self.psd_collapse_initialized = true;
-        }
-    }
-
-    pub fn toggle_psd_group_collapsed(&mut self, group_index: usize) {
-        self.sync_default_psd_collapse();
-        if !self.psd_collapsed_groups.remove(&group_index) {
-            self.psd_collapsed_groups.insert(group_index);
-        }
-    }
-
-    pub fn set_all_psd_groups_collapsed(&mut self, collapsed: bool) {
-        self.psd_collapsed_groups.clear();
-        self.psd_collapse_initialized = true;
-        if collapsed {
-            for l in &self.layers {
-                if l.is_group {
-                    self.psd_collapsed_groups.insert(l.index);
-                }
-            }
-        }
-    }
-
-    pub fn psd_all_groups_collapsed(&self) -> bool {
-        let mut any_group = false;
-        for l in &self.layers {
-            if l.is_group {
-                any_group = true;
-                if !self.psd_collapsed_groups.contains(&l.index) {
-                    return false;
-                }
-            }
-        }
-        any_group
-    }
-
-    pub fn toggle_psd_group_checked(&mut self, group_index: usize) {
-        if !self.psd_checks_initialized {
-            self.psd_checked_layers = default_visible_pixel_layers(&self.layers);
-            self.psd_checks_initialized = true;
-        }
-        let descendants = decode::psd_group_pixel_descendants(&self.layers, group_index);
-        if descendants.is_empty() {
-            return;
-        }
-        if descendants.iter().all(|idx| self.psd_checked_layers.contains(idx)) {
-            for idx in descendants {
-                self.psd_checked_layers.remove(&idx);
-            }
-        } else {
-            for idx in descendants {
-                self.psd_checked_layers.insert(idx);
-            }
-        }
-        self.apply_psd_checked_overlay();
-    }
-
-    fn sync_default_psd_checks(&mut self) {
-        self.sync_default_psd_collapse();
-        if !self.psd_checks_initialized
-            && self.psd_overlay_layers.is_none()
-            && self.selected_layer.is_none()
-            && !self.layers.is_empty()
-        {
-            self.psd_checked_layers = default_visible_pixel_layers(&self.layers);
-            self.psd_checks_initialized = true;
-        }
-    }
-
-    fn apply_psd_checked_overlay(&mut self) {
-        if self.psd_checked_layers.is_empty() {
-            self.psd_overlay_layers = None;
-            self.selected_layer = None;
-            self.psd_checks_initialized = false;
-            self.reset_transform_for_new_file();
-            self.begin_image_change();
-            self.error = None;
-            self.request_full_current();
-            self.toast("未勾选图层，已显示原图合成");
-        } else {
-            let default_visible = default_visible_pixel_layers(&self.layers);
-            self.psd_overlay_layers = if self.psd_checked_layers == default_visible {
-                None
-            } else {
-                Some(self.psd_checked_layers.iter().copied().collect::<Vec<_>>())
-            };
-            self.selected_layer = None;
-            self.reset_transform_for_new_file();
-            self.begin_image_change();
-            self.error = None;
-            self.request_full_current();
-        }
     }
 
     pub fn cancel_pdf_password(&mut self) {
@@ -5985,11 +5624,7 @@ impl ViewerState {
             .and_then(|p| p.extension())
             .map(|e| matches!(e.to_string_lossy().to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "png" | "bmp" | "webp"))
             .unwrap_or(false);
-        ext_ok
-            && self.gif_frames.len() <= 1
-            && self.selected_layer.is_none()
-            && self.psd_overlay_layers.is_none()
-            && !self.rotate_save_in_progress
+        ext_ok && self.gif_frames.len() <= 1 && !self.rotate_save_in_progress
     }
 
     /// 当前目标文件的画面是否尚未可靠呈现：错误卡片（本身就是当前目标的错误）、
@@ -6010,7 +5645,7 @@ impl ViewerState {
             return false;
         }
         !self.current_image_key().is_some_and(|k| {
-            self.engine.is_key_active(&k.path, k.page, k.layer) && self.engine.is_ready()
+            self.engine.is_key_active(&k.path, k.page) && self.engine.is_ready()
         })
     }
 
@@ -6340,8 +5975,6 @@ fn decode_export_rgba_source(
     path: &Path,
     page: usize,
     kind: FileKind,
-    layer: Option<usize>,
-    layer_set: Option<Vec<usize>>,
     anim_frame: Option<Arc<image::RgbaImage>>,
 ) -> Result<image::RgbaImage, String> {
     if let Some(frame) = anim_frame {
@@ -6350,16 +5983,8 @@ fn decode_export_rgba_source(
     if kind == FileKind::Raster {
         return decode_full_resolution_srgba(path);
     }
-    let decoded = if let Some(indices) = layer_set.filter(|v| !v.is_empty()) {
-        decode::decode_psd_layers_composite(path, &indices, &|| true)
-            .map(|d| d.rgba.as_ref().clone())
-    } else if let Some(li) = layer.filter(|_| kind == FileKind::Psd) {
-        decode::decode_psd_single_layer_cancellable(path, li, || true)
-            .map(|d| d.rgba.as_ref().clone())
-    } else {
-        decode::decode_uncapped(path, page, kind, 0, &|| true)
-            .map(|d| d.rgba.as_ref().clone())
-    };
+    let decoded = decode::decode_uncapped(path, page, kind, 0, &|| true)
+        .map(|d| d.rgba.as_ref().clone());
     decoded.map(|mut rgba| {
         crate::icc::convert_icc_in_place(path, &mut rgba);
         rgba
@@ -6464,7 +6089,10 @@ impl DirScanFiles {
 
 /// 枚举目录内的支持图片并在后台线程一并采集文件属性（mtime、长度），
 /// 使主线程应用结果与排序时无需逐文件访问磁盘。
-fn scan_dir_images_once(dir: &Path) -> Result<DirScanFiles, String> {
+fn scan_dir_images_once(
+    dir: &Path,
+    accept: impl Fn(&Path) -> bool,
+) -> Result<DirScanFiles, String> {
     let rd = std::fs::read_dir(dir)
         .map_err(|e| format!("无法读取文件夹 {}：{e}", dir.display()))?;
     let mut files = Vec::new();
@@ -6489,12 +6117,7 @@ fn scan_dir_images_once(dir: &Path) -> Result<DirScanFiles, String> {
                 continue;
             }
         };
-        if file_type.is_file()
-            && p.extension()
-                .and_then(|e| e.to_str())
-                .map(decode::is_supported_ext)
-                .unwrap_or(false)
-        {
+        if file_type.is_file() && accept(&p) {
             if p.to_string_lossy().contains("kakaview-paste") {
                 continue;
             }
@@ -6524,9 +6147,28 @@ fn scan_dir_images_once(dir: &Path) -> Result<DirScanFiles, String> {
 
 /// 在后台线程内做一次收尾复核，避免主线程逐文件访问磁盘时安装过期扫描。
 /// 文件在复核后仍可能被外部修改，后续解码与快照门禁会继续拒绝旧版本结果。
-pub fn scan_dir_images(dir: &Path) -> Result<DirScanFiles, String> {
+
+pub fn ext_enabled_for_path(cfg: &AppConfig, path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|ext| cfg.is_format_enabled_in_app(ext))
+        .unwrap_or(true)
+}
+
+pub fn scan_dir_images_filtered(dir: &Path, cfg: &AppConfig) -> Result<DirScanFiles, String> {
+    scan_dir_images_with(dir, |p| {
+        p.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| decode::is_supported_ext(ext) && cfg.is_format_enabled_in_app(ext))
+    })
+}
+
+fn scan_dir_images_with(
+    dir: &Path,
+    accept: impl Fn(&Path) -> bool + Copy,
+) -> Result<DirScanFiles, String> {
     for attempt in 0..2 {
-        let scan = scan_dir_images_once(dir)?;
+        let scan = scan_dir_images_once(dir, accept)?;
         let stable = scan.files.iter().all(|path| {
             let key = norm_key(path);
             let current = std::fs::metadata(path)
@@ -6542,6 +6184,15 @@ pub fn scan_dir_images(dir: &Path) -> Result<DirScanFiles, String> {
         }
     }
     unreachable!("目录扫描至少执行一次")
+}
+
+pub fn scan_dir_images(dir: &Path) -> Result<DirScanFiles, String> {
+    scan_dir_images_with(dir, |p| {
+        p.extension()
+            .and_then(|e| e.to_str())
+            .map(decode::is_supported_ext)
+            .unwrap_or(false)
+    })
 }
 
 pub fn to_color_image(rgba: &image::RgbaImage) -> egui::ColorImage {
@@ -6888,16 +6539,15 @@ mod tests {
             0,
             target.clone(),
             0,
-            None,
             stale_stamp,
-            Err("轻量元信息读取不支持该格式".into()),
+            Ok((crate::decode::FileMeta::default(), 1)),
         ));
         st.drain_lightweight_meta();
         assert!(st.error.is_none(), "过期 seq 的元信息结果不应触发 Full 回退");
 
         let loaded = pump_until(&mut st, &ctx, Duration::from_secs(10), |st| {
             st.current_path() == Some(target.as_path())
-                && st.engine.is_key_active(&target, 0, None)
+                && st.engine.is_key_active(&target, 0)
                 && st.engine.is_ready()
         });
         assert!(loaded, "快速连点收敛后当前图应完成解码显示");
@@ -6933,7 +6583,7 @@ mod tests {
             builder.composite(PixelData::Rgba8(rgba));
             std::fs::write(&path, builder.to_bytes().unwrap()).unwrap();
 
-            let out = decode_export_rgba_source(&path, 0, FileKind::Psd, None, None, None).unwrap();
+            let out = decode_export_rgba_source(&path, 0, FileKind::Psd, None).unwrap();
             assert_eq!(out.dimensions(), (w, h), "{ext} 导出原始尺寸必须保持 {w}×{h}");
             assert_eq!(out.get_pixel(10, 20).0, [10, 20, 128, 255]);
         }
@@ -6961,7 +6611,7 @@ mod tests {
         st.goto_page_open = false;
         st.page_count = 1;
         st.pdf_page_count_hint.insert(pdf.clone(), 1);
-        st.meta_light_inflight = Some((pdf, 0, None));
+        st.meta_light_inflight = Some((pdf, 0));
         st.open_goto_page();
         assert!(!st.goto_page_open);
         assert!(st.toast.as_ref().is_some_and(|t| t.text.contains("正在读取文档页数")));
@@ -7081,6 +6731,70 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         false
+    }
+
+    #[test]
+    fn disabled_formats_are_excluded_from_folder_scan() {
+        let (guard, root, paths) = make_dir_media("ext-filter", &[("a.png", 8, 8)]);
+        let _keep = guard;
+        let src_png = &paths[0];
+        std::fs::copy(src_png, root.join("b.pdf")).unwrap();
+        std::fs::copy(src_png, root.join("c.ai")).unwrap();
+        std::fs::copy(src_png, root.join("d.psd")).unwrap();
+        let mut cfg = test_config();
+        cfg.set_format_enabled_in_app("ai", false);
+        cfg.set_format_enabled_in_app("PDF", false);
+        assert!(!ext_enabled_for_path(&cfg, Path::new("x.ai")));
+        assert!(ext_enabled_for_path(&cfg, Path::new("x.png")));
+        let scan = scan_dir_images_filtered(&root, &cfg).unwrap();
+        let exts: Vec<&str> = scan.files.iter().filter_map(|p| p.extension().and_then(|e| e.to_str())).collect();
+        assert_eq!(exts.len(), 2, "expected only png and psd in scan, got {:?}", exts);
+        assert!(exts.contains(&"png") && exts.contains(&"psd"));
+    }
+
+    fn make_dir_with_disabled_ext(
+        label: &str,
+        enabled_names: &[&str],
+        disabled_name: &str,
+    ) -> (TempDir, PathBuf, Vec<PathBuf>) {
+        let mut entries: Vec<(&str, u32, u32)> = enabled_names.iter().map(|n| (*n, 8, 8)).collect();
+        let fallback_png = "fallback_enabled.png";
+        entries.push((fallback_png, 8, 8));
+        let (guard, root, mut paths) = make_dir_media(label, &entries);
+        let renamed = root.join(disabled_name);
+        std::fs::rename(&root.join(fallback_png), &renamed).unwrap();
+        paths.retain(|p| p.file_name().and_then(|s| s.to_str()) != Some(fallback_png));
+        paths.push(renamed);
+        (guard, root, paths)
+    }
+
+    #[test]
+    fn opening_folder_with_disabled_formats_still_lists_only_enabled_formats() {
+        let (guard, root, _) = make_dir_with_disabled_ext("open-disabled", &["a.png"], "b.ai");
+        let _keep = guard;
+        let mut cfg = test_config();
+        cfg.set_format_enabled_in_app("ai", false);
+        let ctx = egui::Context::default();
+        let mut st = ViewerState::new(cfg);
+        st.open_target(&root);
+        assert!(pump_until(&mut st, &ctx, Duration::from_secs(5), |st| st.all_files.len() == 1), "expected exactly 1 enabled file, got {}", st.all_files.len());
+        assert!(st.all_files[0].extension().is_some_and(|e| e == "png"));
+    }
+
+    #[test]
+    fn explicitly_opened_disabled_format_stays_visible_in_its_list() {
+        let (_guard, root, files) = make_dir_with_disabled_ext("explicit-disabled", &["a.png"], "b.ai");
+        let ai = files[1].clone();
+        assert!(root.join("b.ai").is_file());
+        let mut cfg = test_config();
+        cfg.set_format_enabled_in_app("ai", false);
+        let mut st = ViewerState::new(cfg);
+        st.set_files(files.clone(), 1);
+        st.apply_browse_filter(None);
+        assert_eq!(st.current_path(), Some(ai.as_path()));
+        assert!(st.files.iter().any(|p| p == &ai));
+        st.apply_browse_filter(Some(&norm_key(&ai)));
+        assert!(st.files.iter().any(|p| p == &ai));
     }
 
     fn view_path(st: &ViewerState) -> Option<&Path> {
@@ -7266,7 +6980,7 @@ mod tests {
         st.set_files(paths.clone(), 2); // 旧索引非 0：当前是 cherry
         assert!(
             pump_until(&mut st, &ctx, Duration::from_secs(20), |st| {
-                st.engine.is_key_active(&cherry, 0, None) && st.engine.is_ready()
+                st.engine.is_key_active(&cherry, 0) && st.engine.is_ready()
             }),
             "cherry.png 未完成加载"
         );
@@ -7275,7 +6989,7 @@ mod tests {
         assert_eq!(st.files, vec![banana.clone()]);
         assert!(
             pump_until(&mut st, &ctx, Duration::from_secs(20), |st| {
-                st.engine.is_key_active(&banana, 0, None) && st.engine.is_ready()
+                st.engine.is_key_active(&banana, 0) && st.engine.is_ready()
             }),
             "筛选后引擎未切换到 banana.png"
         );
@@ -7305,7 +7019,7 @@ mod tests {
         st.set_files(paths.clone(), 0);
         assert!(
             pump_until(&mut st, &ctx, Duration::from_secs(20), |st| {
-                st.engine.is_key_active(&apple, 0, None) && st.engine.is_ready()
+                st.engine.is_key_active(&apple, 0) && st.engine.is_ready()
             }),
             "apple.png 未完成加载"
         );
@@ -7315,7 +7029,7 @@ mod tests {
         st.refresh_browse_view();
         assert_eq!(st.files, vec![apple.clone(), banana.clone()]);
         assert_eq!(st.current_path(), Some(apple.as_path()));
-        assert!(st.engine.is_key_active(&apple, 0, None));
+        assert!(st.engine.is_key_active(&apple, 0));
 
         // 收藏筛选排除 A：切换到 B 并完成加载
         st.config.toggle_favorite(&banana);
@@ -7325,7 +7039,7 @@ mod tests {
         assert_eq!(st.files, vec![banana.clone()]);
         assert!(
             pump_until(&mut st, &ctx, Duration::from_secs(20), |st| {
-                st.engine.is_key_active(&banana, 0, None) && st.engine.is_ready()
+                st.engine.is_key_active(&banana, 0) && st.engine.is_ready()
             }),
             "收藏筛选后未切换到 banana.png"
         );
@@ -7335,7 +7049,7 @@ mod tests {
         st.clear_browse_filters();
         assert_eq!(st.files, vec![apple.clone(), banana.clone()]);
         assert_eq!(st.current_path(), Some(banana.as_path()));
-        assert!(st.engine.is_key_active(&banana, 0, None));
+        assert!(st.engine.is_key_active(&banana, 0));
     }
 
     #[test]
@@ -7351,7 +7065,7 @@ mod tests {
         assert_eq!(st.multi_selected.len(), 3);
         assert!(
             pump_until(&mut st, &ctx, Duration::from_secs(20), |st| {
-                st.engine.is_key_active(&a, 0, None) && st.engine.is_ready()
+                st.engine.is_key_active(&a, 0) && st.engine.is_ready()
             }),
             "a.png 未完成加载"
         );
@@ -7364,7 +7078,7 @@ mod tests {
         assert_eq!(st.files, vec![b.clone(), c.clone()]);
         assert!(
             pump_until(&mut st, &ctx, Duration::from_secs(20), |st| {
-                st.engine.is_key_active(&b, 0, None) && st.engine.is_ready()
+                st.engine.is_key_active(&b, 0) && st.engine.is_ready()
             }),
             "筛选回落后未加载 b.png"
         );
@@ -7433,7 +7147,7 @@ mod tests {
         let ctx = egui::Context::default();
         assert!(
             pump_until(&mut st, &ctx, Duration::from_secs(20), |st| {
-                st.engine.is_key_active(&b, 0, None) && st.engine.is_ready()
+                st.engine.is_key_active(&b, 0) && st.engine.is_ready()
             }),
             "b.png 未完成加载"
         );
@@ -7470,7 +7184,7 @@ mod tests {
         st.set_files(paths.clone(), 0);
         assert!(
             pump_until(&mut st, &ctx, Duration::from_secs(20), |st| {
-                st.engine.is_key_active(&apple, 0, None) && st.engine.is_ready()
+                st.engine.is_key_active(&apple, 0) && st.engine.is_ready()
             }),
             "apple.png 未完成加载"
         );
@@ -7488,7 +7202,7 @@ mod tests {
             Some(apple.as_path()),
             "恢复后选中实际画面对应文件"
         );
-        assert!(st.engine.is_key_active(&apple, 0, None));
+        assert!(st.engine.is_key_active(&apple, 0));
 
         // 全集为空时没有当前文件
         st.set_files(Vec::new(), 0);
@@ -7584,7 +7298,7 @@ mod tests {
         st.set_files(paths.clone(), 0);
         assert!(
             pump_until(&mut st, &ctx, Duration::from_secs(20), |st| {
-                st.engine.is_key_active(&a, 0, None) && st.engine.is_ready()
+                st.engine.is_key_active(&a, 0) && st.engine.is_ready()
             }),
             "a.png 未完成加载"
         );
@@ -7600,8 +7314,8 @@ mod tests {
         assert_eq!(st.current_path(), Some(c.as_path()));
         assert_eq!(view_path(&st), None);
         // 主循环 tick 已让引擎接管 C，但首帧还没就绪（确定性构造，不等线程）
-        st.engine.open(&ctx, &c, 0, None, FileKind::Raster, None);
-        assert!(st.engine.is_key_active(&c, 0, None) && !st.engine.is_ready());
+        st.engine.open(&ctx, &c, 0, FileKind::Raster, None);
+        assert!(st.engine.is_key_active(&c, 0) && !st.engine.is_ready());
         st.config.confirm_delete = true;
         st.request_delete_current();
         assert!(
@@ -7618,7 +7332,7 @@ mod tests {
         // C 首帧就绪并安装到 view 后，当前图删除恢复
         assert!(
             pump_until(&mut st, &ctx, Duration::from_secs(20), |st| {
-                st.engine.is_key_active(&c, 0, None)
+                st.engine.is_key_active(&c, 0)
                     && st.engine.is_ready()
                     && st.view.as_ref().is_some_and(|v| v.key.path == c && !v.provisional)
             }),
@@ -7667,7 +7381,7 @@ mod tests {
         st.set_files(vec![apple.clone(), broken.clone()], 0);
         assert!(
             pump_until(&mut st, &ctx, Duration::from_secs(20), |st| {
-                st.engine.is_key_active(&apple, 0, None) && st.engine.is_ready()
+                st.engine.is_key_active(&apple, 0) && st.engine.is_ready()
             }),
             "apple.png 未完成加载"
         );
@@ -7820,7 +7534,7 @@ mod tests {
         st.set_files(paths.clone(), 2);
         assert!(
             pump_until(&mut st, &ctx, Duration::from_secs(20), |st| {
-                st.engine.is_key_active(&c, 0, None) && st.engine.is_ready()
+                st.engine.is_key_active(&c, 0) && st.engine.is_ready()
             }),
             "c.png 未完成加载"
         );
@@ -8039,7 +7753,7 @@ mod tests {
                 st.dir_scan_pending() == 0
                     && st.files.len() == 2
                     && st.current_path() == Some(b1.as_path())
-                    && st.engine.is_key_active(&b1, 0, None)
+                    && st.engine.is_key_active(&b1, 0)
                     && st.engine.is_ready()
             }),
             "B 文件及同目录补扫未完成"
@@ -8386,7 +8100,7 @@ mod tests {
         st.set_files(a_files.clone(), 0);
         assert!(
             pump_until(&mut st, &ctx, Duration::from_secs(20), |st| {
-                st.engine.is_key_active(&a_files[0], 0, None) && st.engine.is_ready()
+                st.engine.is_key_active(&a_files[0], 0) && st.engine.is_ready()
             }),
             "a1.png 未完成加载"
         );
@@ -8428,7 +8142,7 @@ mod tests {
         assert_eq!(st.current_path(), Some(a_files[0].as_path()));
         assert!(
             pump_until(&mut st, &ctx, Duration::from_secs(20), |st| {
-                st.engine.is_key_active(&a_files[0], 0, None) && st.engine.is_ready()
+                st.engine.is_key_active(&a_files[0], 0) && st.engine.is_ready()
             }),
             "回落后 a1.png 未完成加载"
         );
@@ -8636,7 +8350,7 @@ mod tests {
         assert!(pump_until(&mut st, &ctx, Duration::from_secs(20), |st| {
             st.files.len() == 2
                 && st.dir_scan_pending() == 0
-                && st.engine.is_key_active(&a_files[0], 0, None)
+                && st.engine.is_key_active(&a_files[0], 0)
                 && st.engine.is_ready()
         }));
         assert_eq!(st.current_path(), Some(a_files[0].as_path()));
@@ -8652,7 +8366,7 @@ mod tests {
         assert_eq!(st.files, a_files);
         assert_eq!(st.all_files, a_files);
         assert_eq!(st.current_path(), Some(a_files[0].as_path()));
-        assert!(st.engine.is_key_active(&a_files[0], 0, None));
+        assert!(st.engine.is_key_active(&a_files[0], 0));
         assert!(
             st.toast
                 .as_ref()
@@ -8965,7 +8679,7 @@ mod tests {
                 st.dir_scan_pending() == 0
                     && st.files.len() == 2
                     && st.current_path() == Some(target.as_path())
-                    && st.engine.is_key_active(&target, 0, None)
+                    && st.engine.is_key_active(&target, 0)
                     && st.engine.is_ready()
             }),
             "单图打开与同目录补扫未完成"
@@ -9021,17 +8735,13 @@ fn strip_matching_extension(stem: &str, orig_ext: Option<&str>) -> String {
 
 fn job_key_matches_path(key: &JobKey, norm_path: &str) -> bool {
     match key {
-        JobKey::Thumb { path, .. }
-        | JobKey::LayerThumb { path, .. }
-        | JobKey::Full { path, .. } => norm_key(path) == norm_path,
+        JobKey::Thumb { path, .. } | JobKey::Full { path, .. } => norm_key(path) == norm_path,
     }
 }
 
 fn job_key_path_matches_set(key: &JobKey, set: &HashSet<String>) -> bool {
     match key {
-        JobKey::Thumb { path, .. }
-        | JobKey::LayerThumb { path, .. }
-        | JobKey::Full { path, .. } => set.contains(&norm_key(path)),
+        JobKey::Thumb { path, .. } | JobKey::Full { path, .. } => set.contains(&norm_key(path)),
     }
 }
 
@@ -9109,22 +8819,6 @@ fn next_available_export_path(dir: &Path, stem: &str, ext: &str, source: &Path) 
     None
 }
 
-fn default_visible_pixel_layers(layers: &[PsdLayerInfo]) -> std::collections::BTreeSet<usize> {
-    let visible: std::collections::BTreeSet<usize> = layers
-        .iter()
-        .filter(|l| !l.is_group && l.visible)
-        .map(|l| l.index)
-        .collect();
-    if !visible.is_empty() {
-        return visible;
-    }
-    layers
-        .iter()
-        .filter(|l| !l.is_group)
-        .map(|l| l.index)
-        .collect()
-}
-
 fn spawn_paste_temp_cleanup() {
     std::thread::spawn(|| {
         let dir = std::env::temp_dir().join("kakaview-paste");
@@ -9149,39 +8843,4 @@ fn spawn_paste_temp_cleanup() {
             }
         }
     });
-}
-
-#[cfg(test)]
-mod psd_group_state_tests {
-    use super::*;
-
-    #[test]
-    fn default_visible_layers_respect_hidden_groups_and_ignore_groups() {
-        let layers: Vec<PsdLayerInfo> = crate::psd_rows::psd_group_fixture::expected_tuples()
-            .into_iter()
-            .map(
-                |(index, name, depth, is_group, visible, opacity, collapsed_by_default)| {
-                    PsdLayerInfo {
-                        index,
-                        name,
-                        depth,
-                        visible,
-                        opacity,
-                        is_group,
-                        collapsed_by_default,
-                    }
-                },
-            )
-            .collect();
-        let default_set = default_visible_pixel_layers(&layers);
-        let expected: std::collections::BTreeSet<usize> = [11, 9, 7, 0].into_iter().collect();
-        assert_eq!(default_set, expected);
-        assert!(
-            default_set.iter().all(|idx| !layers
-                .iter()
-                .find(|l| l.index == *idx)
-                .unwrap()
-                .is_group)
-        );
-    }
 }

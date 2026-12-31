@@ -1,6 +1,6 @@
 # KakaView
 
-Windows 上的原生看图与设计文件查看器。基于 Rust + eframe / egui + OpenGL 自绘界面，支持常见图片、动图、相机 RAW，以及 PSD / PSB / AI / PDF / EPS 设计文档预览和图层浏览。
+Windows 上的原生看图与设计文件查看器。基于 Rust + eframe / egui + OpenGL 自绘界面，追求轻量、低占用与快速响应，支持常见图片、动图、相机 RAW，以及 PSD / PSB / AI / PDF / EPS 设计文档预览。
 
 项目仓库：<https://github.com/kkya11/KakaView>
 
@@ -10,7 +10,8 @@ Windows 上的原生看图与设计文件查看器。基于 Rust + eframe / egui
 
 - **安装程序（推荐）**：下载 `KakaView-Setup-<版本>.exe` 双击安装。
   - 默认安装到 `%LOCALAPPDATA%\Programs\KakaView`，安装程序本身不需要管理员权限。
-  - 自动创建桌面与开始菜单快捷方式，注册“打开方式”和右键“用 KakaView 查看”菜单（不会强行篡改系统默认看图软件）。
+  - 自动创建桌面与开始菜单快捷方式，注册“打开方式”和右键“用 KakaView 查看”菜单（不会强行篡改系统默认看图软件，也不会在启动时偷偷重新注册全部格式）。
+  - 可按格式自选接管范围：右上角「…」→「文件关联与打开方式」（或「设置 → 系统集成」）提供 13 组格式开关。「本软件内」控制浏览文件夹时是否加载该格式（取消勾选时若它当前默认由 KakaView 打开，会自动解除其默认关联）；「右键打开方式」控制是否出现在右键「打开方式」中。点击「选择软件…」可用系统窗口临时选其它软件打开；设为系统默认应用需在 Windows「默认应用」设置页亲自确认（Windows 10/11 限制软件直接修改默认关联）。
   - 安装时默认勾选「启用资源管理器缩略图」，仅这一项会请求一次 UAC 管理员授权，也可稍后在设置里开关。
   - 通过 Windows「设置 → 应用 → 安装的应用」或开始菜单「卸载 KakaView」卸载。
 - **绿色便携包**：下载 `KakaView-<版本>.zip`，完整解压到非系统目录后运行 `kakaview.exe`。
@@ -24,13 +25,14 @@ Windows 上的原生看图与设计文件查看器。基于 Rust + eframe / egui
 - **安装版**：沿用当前安装目录静默覆盖更新。
 - **绿色便携包**：直接解压在哪就原地更新到哪（若目录需要管理员写权限，安装器会弹出一次系统授权提示；若同一台电脑已经在别处装过安装版，则会更新已有的安装版目录）。
 - **旧版本升级到 1.0.4**：1.0.3 及更早版本的更新器在中文路径下重新打开软件时可能弹出一次「找不到文件」的报错，这是旧版自身的问题；点击「确定」关掉报错，再手动双击桌面图标打开即可，打开后已是新版本，之后再升级就不会再出现。
+- **升级到 1.0.5**：去掉了图层浏览，修复了多格式混排文件夹快速切图卡死与内存暴涨的问题，新增了按格式选择打开方式（「…」→「文件关联与打开方式」）。已在用 1.0.4 的用户直接点「检查更新」即可一键升级。
 
 ## 支持的格式
 
 | 格式 | 说明 |
 |---|---|
 | JPG / PNG / GIF（含动图）/ BMP / WebP（含动图）/ TIFF（含多页）/ ICO / SVG / TGA / QOI / HDR / EXR / DDS / PNM 等 | 程序内置解码 |
-| PSD / PSB | 内置解码，支持图层与图层组浏览、展开/收起、单层或整组勾选叠加查看 |
+| PSD / PSB | 内置解码，合并图流式行读取与分块高清预览；未保存合并图的文件直接秒开内嵌预览（按 `P` 可在 Photoshop 打开原图） |
 | PDF / 新版 AI | 内置 `pdfium.dll` 多页瓦片渲染，支持加密 PDF 密码输入、放大高清重渲染 |
 | 老版 AI / EPS | 内置便携版 Ghostscript 渲染 |
 | 相机 RAW（CR2/CR3/NEF/ARW/DNG 等）、HEIC / HEIF / AVIF | 依赖 Windows 系统已安装的 WIC 解码扩展（可从微软商店安装 Raw Image Extension、HEIF Image Extensions、AV1 Video Extension） |
@@ -70,8 +72,7 @@ Windows 上的原生看图与设计文件查看器。基于 Rust + eframe / egui
 ## 已知限制
 
 - 界面目前仅提供简体中文，暂无多语言切换。
-- PSD / PSB 图层面板的叠加预览使用普通 alpha 混合，不包含 Photoshop 混合模式、调整图层、矢量蒙版与填充不透明度；最终精细效果请以 Photoshop 为准。超大 PSD（≥256MB 或超像素阈值）走快速合成预览时不加载图层面板。
-- AI（PDF 兼容格式）暂不提供图层列表 / 单层显示（PDFium 不提供 OCG 图层接口）。
+- PSD / PSB 只预览合并图以保持轻量与低内存占用，不提供图层面板；Photoshop 未勾选「最大兼容性」保存的文件合并区只是占位空白，程序会直接显示内嵌 JPEG 预览，需要查看分层效果请按 `P` 用 Photoshop 打开原图。
 - ICC 色彩管理目前仅对嵌入的 RGB profile 自动转换到 sRGB；CMYK / 灰度印刷配置文件暂不做自动转换。
 - JPG 旋转保存回原文件采用高质量重编码（质量 98%）并保留原 EXIF/GPS/ICC，未使用无损 jpegtran 旋转；覆盖前会自动备份，可用 `Ctrl+Z` 撤销。
 - 相机 RAW 与 HEIC / AVIF 依赖系统 WIC 解码扩展，未安装对应扩展的系统可能无法解码。
@@ -117,6 +118,9 @@ cargo test --all-targets
 cargo build --release --bin kakaview
 python -X utf8 qa-shots/verify_1to1_e2e.py
 python -X utf8 qa-shots/verify_1to1_stress.py
+
+# 多格式混合目录快速切图防卡死 / 内存压力回归（仅需 Python 3 标准库，默认使用隔离配置）
+python -X utf8 qa-shots/verify_mixed_rapid.py
 ```
 
 如需指定测试用的大图样本，可设置环境变量 `KAKAVIEW_TEST_BIG_PNG` 指向一张大尺寸 PNG；未设置时测试脚本会自动生成合成大图。被测程序路径可用 `KAKAVIEW_EXE` 指定。

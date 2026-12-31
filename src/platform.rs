@@ -655,11 +655,9 @@ pub fn undo_last_recycle_restore(original_paths: &[std::path::PathBuf]) -> Resul
     }
 }
 
-/// 弹出 Windows 原生“打开方式…”对话框。
+/// 弹出 Windows 原生“打开方式”选择器（OAIF_EXEC：交给系统官方流程执行所选应用并处理「始终」偏好）。
 pub fn open_with_dialog(path: &Path) -> Result<(), String> {
-    use windows::Win32::UI::Shell::{
-        OAIF_EXEC, OAIF_HIDE_REGISTRATION, OPENASINFO, SHOpenWithDialog,
-    };
+    use windows::Win32::UI::Shell::{OAIF_EXEC, OPENASINFO, SHOpenWithDialog};
     if !path.is_file() {
         return Err("文件不存在".into());
     }
@@ -672,9 +670,14 @@ pub fn open_with_dialog(path: &Path) -> Result<(), String> {
     let info = OPENASINFO {
         pcszFile: windows::core::PCWSTR(wide.as_ptr()),
         pcszClass: windows::core::PCWSTR::null(),
-        oaifInFlags: OAIF_EXEC | OAIF_HIDE_REGISTRATION,
+        oaifInFlags: OAIF_EXEC,
     };
-    unsafe { SHOpenWithDialog(None, &info) }.map_err(|e| format!("无法打开“打开方式”对话框：{e}"))
+    if let Err(e) = unsafe { SHOpenWithDialog(None, &info) } {
+        if e.code().0 as u32 != 0x8007_04C7 {
+            return Err(format!("无法打开“打开方式”对话框：{e}"));
+        }
+    }
+    Ok(())
 }
 
 /// 弹出 Windows 文件属性对话框。
@@ -739,7 +742,7 @@ pub fn set_as_wallpaper(path: &Path) -> Result<(), String> {
         std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建壁纸缓存目录：{e}"))?;
         let bmp_path = dir.join("current-wallpaper.bmp");
         // 走统一解码器（已处理 EXIF 转正），PSD / AI / PDF / SVG 也能直接设为壁纸
-        let d = crate::decode::decode_any(path, 0, true, None)
+        let d = crate::decode::decode_any(path, 0, true)
             .map_err(|e| format!("读取图片用于壁纸失败：{e}"))?;
         let rgba = &*d.rgba;
         let mut rgb = image::RgbImage::new(rgba.width(), rgba.height());
@@ -1150,7 +1153,6 @@ pub struct DragSpec {
 #[derive(Clone, Copy, Default)]
 pub struct DragPixelSource {
     pub page: usize,
-    pub layer: Option<usize>,
     pub angle: i32,
     pub flip_h: bool,
     pub flip_v: bool,

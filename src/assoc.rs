@@ -281,6 +281,58 @@ pub const FORMAT_DEFS: &[FormatDef] = &[
 /// 与解码层 `ALL_SUPPORTED_EXTS` 同源的全部可打开扩展名（用于 SupportedTypes 与默认格式统计）。
 pub const ALL_EXTS: &[&str] = decode::ALL_SUPPORTED_EXTS;
 
+pub struct FormatGroup {
+    pub label: &'static str,
+    pub exts: &'static [&'static str],
+}
+
+pub const FORMAT_GROUPS: &[FormatGroup] = &[
+    FormatGroup { label: "JPG / JPEG", exts: &["jpg", "jpeg"] },
+    FormatGroup { label: "PNG", exts: &["png"] },
+    FormatGroup { label: "GIF", exts: &["gif"] },
+    FormatGroup { label: "WebP", exts: &["webp"] },
+    FormatGroup { label: "TIFF", exts: &["tif", "tiff"] },
+    FormatGroup { label: "PSD / PSB", exts: &["psd", "psb"] },
+    FormatGroup { label: "PDF", exts: &["pdf"] },
+    FormatGroup { label: "AI", exts: &["ai"] },
+    FormatGroup { label: "EPS", exts: &["eps"] },
+    FormatGroup { label: "SVG", exts: &["svg"] },
+    FormatGroup {
+        label: "HEIC / HEIF / AVIF",
+        exts: &["heic", "heif", "avif"],
+    },
+    FormatGroup {
+        label: "相机 RAW",
+        exts: &["cr2", "cr3", "nef", "nrw", "arw", "dng", "orf", "rw2", "raf", "pef", "srw"],
+    },
+    FormatGroup {
+        label: "其他位图（BMP/ICO/TGA/HDR 等）",
+        exts: &["bmp", "ico", "tga", "dds", "qoi", "hdr", "exr", "pbm", "pgm", "ppm"],
+    },
+];
+
+fn normalize_ext(ext: &str) -> String {
+    ext.trim().trim_start_matches('.').to_ascii_lowercase()
+}
+
+pub fn format_def_for(ext: &str) -> Option<&'static FormatDef> {
+    let key = normalize_ext(ext);
+    FORMAT_DEFS.iter().find(|fd| fd.ext == key)
+}
+
+pub fn prog_id_for_ext(ext: &str) -> Option<&'static str> {
+    format_def_for(ext).map(|fd| fd.prog_id)
+}
+
+/// 用户在设置中允许「本软件内打开/浏览」的全部受支持格式。
+pub fn enabled_format_exts(cfg: &crate::config::AppConfig) -> Vec<&'static str> {
+    ALL_EXTS
+        .iter()
+        .copied()
+        .filter(|ext| cfg.is_format_enabled_in_app(ext))
+        .collect()
+}
+
 const APP_REG_NAME: &str = "kakaview.exe";
 const PROG_BASE: &str = r"Software\Classes";
 const REG_APP_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\App Paths\kakaview.exe";
@@ -330,20 +382,42 @@ fn write_progid(hkcu: &winreg::RegKey, fd: &FormatDef, exe_str: &str) -> Result<
         .map_err(|e| e.to_string())?;
     ck.set_value("", &format!("\"{exe_str}\" \"%1\""))
         .map_err(|e| e.to_string())?;
-
-    // 注册到右键“打开方式”列表
-    let (ow, _) = hkcu
-        .create_subkey(format!(r"{PROG_BASE}\.{}\OpenWithProgids", fd.ext))
-        .map_err(|e| e.to_string())?;
-    ow.set_value(fd.prog_id, &"").map_err(|e| e.to_string())?;
     Ok(())
 }
 
-fn register_app_paths(exe_str: &str) -> Result<(), String> {
-    use winreg::RegKey;
-    use winreg::enums::HKEY_CURRENT_USER;
-    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    // App Paths（系统直接搜 kakaview.exe 可启动）
+fn set_open_with_progids(
+    hkcu: &winreg::RegKey,
+    fd: &FormatDef,
+    enabled: bool,
+) -> Result<(), String> {
+    let ow_path = format!(r"{PROG_BASE}\.{}\OpenWithProgids", fd.ext);
+    if enabled {
+        let (ow, _) = hkcu.create_subkey(&ow_path).map_err(|e| e.to_string())?;
+        ow.set_value(fd.prog_id, &"").map_err(|e| e.to_string())?;
+    } else if let Ok(ow) = hkcu.open_subkey_with_flags(&ow_path, winreg::enums::KEY_SET_VALUE) {
+        ow.delete_value(fd.prog_id).ok();
+    }
+    Ok(())
+}
+
+fn app_reg_names(exe_str: &str) -> Vec<String> {
+    let mut names = vec![APP_REG_NAME.to_string()];
+    if let Some(actual_name) = Path::new(exe_str)
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        && !names.iter().any(|n| n.eq_ignore_ascii_case(&actual_name))
+    {
+        names.push(actual_name);
+    }
+    names
+}
+
+/// 写 App Paths、Applications 打开命令、Capabilities 基本信息与 RegisteredApplications（不写具体格式）。
+fn write_app_shell_commands(
+    hkcu: &winreg::RegKey,
+    exe_str: &str,
+    app_names: &[String],
+) -> Result<(), String> {
     let (ap, _) = hkcu.create_subkey(REG_APP_KEY).map_err(|e| e.to_string())?;
     ap.set_value("", &exe_str).map_err(|e| e.to_string())?;
     ap.set_value(
@@ -355,91 +429,81 @@ fn register_app_paths(exe_str: &str) -> Result<(), String> {
     )
     .ok();
 
-    // Applications\kakaview.exe（“打开方式”列表读取此处）
-    let app_key = format!(r"{PROG_BASE}\Applications\{APP_REG_NAME}");
-    let (ak, _) = hkcu.create_subkey(&app_key).map_err(|e| e.to_string())?;
-    ak.set_value("FriendlyAppName", &"KakaView")
-        .map_err(|e| e.to_string())?;
     let icon_str = format!("\"{exe_str}\",0");
-    ak.set_value("Icon", &icon_str).ok();
-    let (cmd, _) = hkcu
-        .create_subkey(format!(r"{app_key}\shell\open\command"))
-        .map_err(|e| e.to_string())?;
-    cmd.set_value("", &format!("\"{exe_str}\" \"%1\""))
-        .map_err(|e| e.to_string())?;
-    for ext in ALL_EXTS {
-        let (sk, _) = hkcu
-            .create_subkey(format!(r"{app_key}\SupportedTypes"))
-            .map_err(|e| e.to_string())?;
-        sk.set_value(&format!(".{ext}"), &"")
-            .map_err(|e| e.to_string())?;
-    }
-
-    // RegisteredApplications + Capabilities（Windows 设置 → 默认应用列表读取此处）
-    let cap_key = format!(r"{PROG_BASE}\Applications\{APP_REG_NAME}\Capabilities");
-    let (ck, _) = hkcu.create_subkey(&cap_key).map_err(|e| e.to_string())?;
-    ck.set_value("ApplicationName", &"KakaView")
-        .map_err(|e| e.to_string())?;
-    ck.set_value("ApplicationDescription", &"KakaView 看图器")
-        .ok();
-    ck.set_value("ApplicationIcon", &icon_str).ok();
-    let (fa, _) = hkcu
-        .create_subkey(format!(r"{cap_key}\FileAssociations"))
-        .map_err(|e| e.to_string())?;
-    for fd in FORMAT_DEFS {
-        fa.set_value(&format!(".{}", fd.ext), &fd.prog_id)
-            .map_err(|e| e.to_string())?;
-    }
     let (ra, _) = hkcu
         .create_subkey("Software\\RegisteredApplications")
         .map_err(|e| e.to_string())?;
-    ra.set_value(
-        APP_REG_NAME,
-        &format!(r"Software\Classes\Applications\{APP_REG_NAME}\Capabilities"),
-    )
-    .map_err(|e| e.to_string())?;
 
-    // 若程序文件被用户改名（如「咔看.exe」），同步为实际文件名注册一份，保证“打开方式”与设置页都能命中
-    if let Some(actual_name) = Path::new(exe_str)
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-    {
-        if !actual_name.eq_ignore_ascii_case(APP_REG_NAME) {
-            let alt_key = format!(r"{PROG_BASE}\Applications\{actual_name}");
-            if let Ok((ak2, _)) = hkcu.create_subkey(&alt_key) {
-                ak2.set_value("FriendlyAppName", &"KakaView").ok();
-                ak2.set_value("Icon", &icon_str).ok();
-                if let Ok((cmd2, _)) = hkcu.create_subkey(format!(r"{alt_key}\shell\open\command"))
-                {
-                    cmd2.set_value("", &format!("\"{exe_str}\" \"%1\"")).ok();
-                }
-                if let Ok((st2, _)) = hkcu.create_subkey(format!(r"{alt_key}\SupportedTypes")) {
-                    for ext in ALL_EXTS {
-                        st2.set_value(&format!(".{ext}"), &"").ok();
-                    }
-                }
-                if let Ok((ck2, _)) = hkcu.create_subkey(format!(r"{alt_key}\Capabilities")) {
-                    ck2.set_value("ApplicationName", &"KakaView").ok();
-                    ck2.set_value("ApplicationIcon", &icon_str).ok();
-                    if let Ok((fa2, _)) =
-                        hkcu.create_subkey(format!(r"{alt_key}\Capabilities\FileAssociations"))
-                    {
-                        for fd in FORMAT_DEFS {
-                            fa2.set_value(&format!(".{}", fd.ext), &fd.prog_id).ok();
-                        }
-                    }
-                }
-            }
-            ra.set_value(
-                &actual_name,
-                &format!(r"Software\Classes\Applications\{actual_name}\Capabilities"),
-            )
+    for app_name in app_names {
+        let app_key = format!(r"{PROG_BASE}\Applications\{app_name}");
+        let (ak, _) = hkcu.create_subkey(&app_key).map_err(|e| e.to_string())?;
+        ak.set_value("FriendlyAppName", &"KakaView")
+            .map_err(|e| e.to_string())?;
+        ak.set_value("Icon", &icon_str).ok();
+        let (cmd, _) = hkcu
+            .create_subkey(format!(r"{app_key}\shell\open\command"))
+            .map_err(|e| e.to_string())?;
+        cmd.set_value("", &format!("\"{exe_str}\" \"%1\""))
+            .map_err(|e| e.to_string())?;
+
+        let (ck, _) = hkcu
+            .create_subkey(format!(r"{app_key}\Capabilities"))
+            .map_err(|e| e.to_string())?;
+        ck.set_value("ApplicationName", &"KakaView")
+            .map_err(|e| e.to_string())?;
+        ck.set_value("ApplicationDescription", &"KakaView 看图器")
             .ok();
+        ck.set_value("ApplicationIcon", &icon_str).ok();
+
+        ra.set_value(
+            app_name,
+            &format!(r"Software\Classes\Applications\{app_name}\Capabilities"),
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// 只让 `exts` 出现在 SupportedTypes 与 Capabilities\FileAssociations，其余支持格式移除对应声明。
+fn write_capabilities_for_exts(
+    hkcu: &winreg::RegKey,
+    app_names: &[String],
+    exts: &[&str],
+) -> Result<(), String> {
+    for app_name in app_names {
+        let app_key = format!(r"{PROG_BASE}\Applications\{app_name}");
+        let (st, _) = hkcu
+            .create_subkey(format!(r"{app_key}\SupportedTypes"))
+            .map_err(|e| e.to_string())?;
+        let (fa, _) = hkcu
+            .create_subkey(format!(r"{app_key}\Capabilities\FileAssociations"))
+            .map_err(|e| e.to_string())?;
+
+        for ext in ALL_EXTS {
+            let enabled = exts.contains(ext);
+            let value_name = format!(".{ext}");
+            if enabled {
+                if let Some(fd) = format_def_for(ext) {
+                    fa.set_value(&value_name, &fd.prog_id)
+                        .map_err(|e| e.to_string())?;
+                }
+                st.set_value(&value_name, &"").map_err(|e| e.to_string())?;
+            } else {
+                let _ = fa.delete_value(&value_name);
+                let _ = st.delete_value(&value_name);
+            }
         }
     }
     Ok(())
 }
 
+fn register_app_paths(exe_str: &str) -> Result<(), String> {
+    use winreg::enums::HKEY_CURRENT_USER;
+    let hkcu = winreg::RegKey::predef(HKEY_CURRENT_USER);
+    let app_names = app_reg_names(exe_str);
+    write_app_shell_commands(&hkcu, exe_str, &app_names)?;
+    write_capabilities_for_exts(&hkcu, &app_names, ALL_EXTS)
+}
 /// 注册一级右键菜单（所有文件右键出现“用 KakaView 查看”+ 子菜单 + 文件夹右键查看此文件夹）。
 pub fn register_context_menu() -> Result<(), String> {
     use winreg::RegKey;
@@ -526,24 +590,6 @@ pub fn is_context_menu_registered() -> bool {
     RegKey::predef(HKEY_CURRENT_USER)
         .open_subkey(r"Software\Classes\*\shell\KakaView")
         .is_ok()
-}
-
-/// 判断“打开方式”注册是否已经指向当前可执行文件。启动时只做一次轻量读取，
-/// 需要补注册时由调用方放到后台，避免首帧等待大量注册表写入与资源管理器刷新。
-pub fn is_open_with_registered() -> bool {
-    use winreg::RegKey;
-    use winreg::enums::HKEY_CURRENT_USER;
-
-    let Ok(exe_str) = current_exe_str() else {
-        return false;
-    };
-    let expected = format!("\"{exe_str}\" \"%1\"");
-    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let key = format!(r"{PROG_BASE}\Applications\{APP_REG_NAME}\shell\open\command");
-    hkcu.open_subkey(key)
-        .ok()
-        .and_then(|command| command.get_value::<String, _>("").ok())
-        .is_some_and(|command| command.eq_ignore_ascii_case(&expected))
 }
 
 fn thumbnail_dll_path() -> Option<PathBuf> {
@@ -840,15 +886,14 @@ fn run_elevated(subcommand: &str) -> Result<(), String> {
 
 /// 全量注册（默认看图器底层）：写能力声明、打开方式、专属图标 ProgID、OpenWithProgids、一级右键，并通知资源管理器刷新。
 /// 注意：不直接改写 UserChoice（Windows 10/11 哈希保护，强改会被系统重置为 Edge/照片并弹警告）。
-/// 用户只需在弹出的官方设置页里点一次即可把这些格式全部设默认。
-/// `with_thumbnail=false` 供安装程序在用户取消勾选「缩略图」任务时使用。
+
 pub fn register_all_association(with_thumbnail: bool) -> Result<(), String> {
-    use winreg::RegKey;
     use winreg::enums::HKEY_CURRENT_USER;
     let exe_str = current_exe_str()?;
-    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let hkcu = winreg::RegKey::predef(HKEY_CURRENT_USER);
     for fd in FORMAT_DEFS {
         write_progid(&hkcu, fd, &exe_str)?;
+        set_open_with_progids(&hkcu, fd, true)?;
     }
     register_app_paths(&exe_str)?;
     register_context_menu()?;
@@ -861,19 +906,130 @@ pub fn register_all_association(with_thumbnail: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// 仅写入打开方式与能力（不开一级右键菜单）
-pub fn register_open_with_only() -> Result<(), String> {
-    use winreg::RegKey;
+/// 只维护「Windows 默认应用设置页」的能力声明（Capabilities / RegisteredApplications），
+/// 绝不触碰右键 OpenWithProgids，也不修改 UserChoice。
+pub fn register_default_candidates_for_cfg(cfg: &crate::config::AppConfig) -> Result<(), String> {
     use winreg::enums::HKEY_CURRENT_USER;
     let exe_str = current_exe_str()?;
-    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    for fd in FORMAT_DEFS {
-        write_progid(&hkcu, fd, &exe_str)?;
+    let hkcu = winreg::RegKey::predef(HKEY_CURRENT_USER);
+    let app_names = app_reg_names(&exe_str);
+    write_app_shell_commands(&hkcu, &exe_str, &app_names)?;
+    for ext in enabled_format_exts(cfg) {
+        if let Some(fd) = format_def_for(ext) {
+            write_progid(&hkcu, fd, &exe_str)?;
+        }
     }
-    register_app_paths(&exe_str)?;
-    register_thumbnail_handler()?;
+    write_capabilities_for_exts(&hkcu, &app_names, &enabled_format_exts(cfg))?;
     notify_assoc_changed();
     Ok(())
+}
+
+/// 原地升级时刷新已注册的右键「打开方式」命令路径（不重写 OpenWithProgids 勾选，也不碰一级右键菜单）。
+pub fn refresh_registered_open_with_paths() -> Result<(), String> {
+    use winreg::enums::HKEY_CURRENT_USER;
+    let exe_str = current_exe_str()?;
+    let hkcu = winreg::RegKey::predef(HKEY_CURRENT_USER);
+    let app_names = app_reg_names(&exe_str);
+    write_app_shell_commands(&hkcu, &exe_str, &app_names)?;
+    for fd in FORMAT_DEFS {
+        if open_with_progid_exists(&hkcu, fd.ext) {
+            write_progid(&hkcu, fd, &exe_str)?;
+        }
+    }
+    notify_assoc_changed();
+    Ok(())
+}
+
+/// 为「选择软件…」准备传给系统打开方式窗口的文件路径：优先用目录里真实的样本文件，
+/// 没有时生成一个占位文件（Windows 打开方式窗口只按扩展名匹配软件）。
+pub fn sample_file_for_open_with(
+    tmp_root: &Path,
+    first_ext: &str,
+    real_sample: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(p) = real_sample.filter(|p| p.is_file()) {
+        return Some(p.to_path_buf());
+    }
+    let ext = normalize_ext(first_ext);
+    if ext.is_empty() || !ext.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    std::fs::create_dir_all(tmp_root).ok()?;
+    let path = tmp_root.join(format!("openwith-sample.{ext}"));
+    if !path.is_file() && std::fs::write(&path, b"").is_err() {
+        return None;
+    }
+    Some(path)
+}
+
+/// 批量设置一组扩展是否出现在右键「打开方式」与默认应用候选列表（只发一次资源管理器刷新广播）。
+pub fn set_formats_open_with(exts: &[&str], enabled: bool) -> Result<(), String> {
+    use winreg::enums::HKEY_CURRENT_USER;
+    if exts.is_empty() {
+        return Ok(());
+    }
+    for ext in exts {
+        if format_def_for(ext).is_none() {
+            return Err(format!("不支持的格式：.{}", normalize_ext(ext)));
+        }
+    }
+    let exe_str = current_exe_str()?;
+    let hkcu = winreg::RegKey::predef(HKEY_CURRENT_USER);
+    let app_names = app_reg_names(&exe_str);
+    write_app_shell_commands(&hkcu, &exe_str, &app_names)?;
+    for ext in exts {
+        let fd = format_def_for(ext).expect("checked above");
+        write_progid(&hkcu, fd, &exe_str)?;
+        set_open_with_progids(&hkcu, fd, enabled)?;
+        set_capability_for_ext(&hkcu, &app_names, fd.ext, enabled)?;
+    }
+    notify_assoc_changed();
+    Ok(())
+}
+
+fn set_capability_for_ext(
+    hkcu: &winreg::RegKey,
+    app_names: &[String],
+    ext: &str,
+    enabled: bool,
+) -> Result<(), String> {
+    for app_name in app_names {
+        let app_key = format!(r"{PROG_BASE}\Applications\{app_name}");
+        let (st, _) = hkcu
+            .create_subkey(format!(r"{app_key}\SupportedTypes"))
+            .map_err(|e| e.to_string())?;
+        let (fa, _) = hkcu
+            .create_subkey(format!(r"{app_key}\Capabilities\FileAssociations"))
+            .map_err(|e| e.to_string())?;
+        let value_name = format!(".{ext}");
+        if enabled {
+            st.set_value(&value_name, &"").map_err(|e| e.to_string())?;
+            if let Some(fd) = format_def_for(ext) {
+                fa.set_value(&value_name, &fd.prog_id)
+                    .map_err(|e| e.to_string())?;
+            }
+        } else {
+            let _ = st.delete_value(&value_name);
+            let _ = fa.delete_value(&value_name);
+        }
+    }
+    Ok(())
+}
+
+fn open_with_progid_exists(hkcu: &winreg::RegKey, ext: &str) -> bool {
+    let key = normalize_ext(ext);
+    let Some(pid) = prog_id_for_ext(&key) else {
+        return false;
+    };
+    hkcu.open_subkey(format!(r"{PROG_BASE}\.{key}\OpenWithProgids"))
+        .and_then(|ow| ow.get_raw_value(pid))
+        .is_ok()
+}
+
+/// 某格式是否已在右键「打开方式」列表注册 KakaView（以 OpenWithProgids 为唯一数据源）。
+pub fn is_format_open_with_registered(ext: &str) -> bool {
+    let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
+    open_with_progid_exists(&hkcu, ext)
 }
 
 fn reg_not_found(e: &std::io::Error) -> bool {
@@ -894,19 +1050,6 @@ pub fn unregister_all_association() -> Result<(), String> {
     if let Err(e) = unregister_thumbnail_handler() {
         errors.push(format!("缩略图处理器：{e}"));
     }
-    for key in [
-        r"Software\Classes\*\shell\KakaView",
-        r"Software\Classes\Directory\shell\KakaView",
-        r"Software\Classes\Folder\shell\KakaView",
-        r"Software\Classes\Directory\Background\shell\KakaView",
-    ] {
-        if let Err(e) = hkcu.delete_subkey_all(key)
-            && !reg_not_found(&e)
-        {
-            errors.push(format!("删除 {key} 失败：{e}"));
-        }
-    }
-
     for fd in FORMAT_DEFS {
         let prog_path = format!(r"{PROG_BASE}\{}", fd.prog_id);
         if let Err(e) = hkcu.delete_subkey_all(&prog_path)
@@ -928,17 +1071,9 @@ pub fn unregister_all_association() -> Result<(), String> {
         }
     }
 
-    let mut app_names = vec![APP_REG_NAME.to_string()];
-    if let Ok(exe_str) = current_exe_str()
-        && let Some(actual_name) = Path::new(&exe_str)
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-        && !app_names
-            .iter()
-            .any(|n| n.eq_ignore_ascii_case(&actual_name))
-    {
-        app_names.push(actual_name);
-    }
+    let app_names = current_exe_str()
+        .map(|exe| app_reg_names(&exe))
+        .unwrap_or_else(|_| vec![APP_REG_NAME.to_string()]);
 
     for app_name in &app_names {
         let app_key = format!(r"{PROG_BASE}\Applications\{app_name}");
@@ -991,14 +1126,49 @@ fn notify_assoc_changed() {
     }
 }
 
-/// 查询某个扩展当前的默认打开程序 ProgID。
+/// 查询某个扩展当前「用户级默认应用」的 ProgID（走 Windows 官方 `IApplicationAssociationRegistration`，
+/// 与 Explorer 双击实际使用的 UserChoice 一致；无用户级默认时回退系统类关联）。
 pub fn current_default_progid(ext: &str) -> Option<String> {
+    let key = normalize_ext(ext);
+    if key.is_empty() {
+        return None;
+    }
+    let ext_str = format!(".{key}");
+    let ext_w: Vec<u16> = ext_str.encode_utf16().chain(std::iter::once(0)).collect();
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::Com::{
+            CLSCTX_INPROC_SERVER, CoCreateInstance, CoInitializeEx, COINIT_APARTMENTTHREADED,
+            CoTaskMemFree,
+        };
+        use windows::Win32::UI::Shell::{
+            AL_USER, AT_FILEEXTENSION, ApplicationAssociationRegistration,
+            IApplicationAssociationRegistration,
+        };
+        use windows::core::{Interface, PCWSTR};
+
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        if let Ok(reg) = CoCreateInstance::<Option<&windows::core::IUnknown>, IApplicationAssociationRegistration>(
+            &ApplicationAssociationRegistration,
+            None,
+            CLSCTX_INPROC_SERVER,
+        ) {
+            if let Ok(pwstr) = reg.QueryCurrentDefault(PCWSTR(ext_w.as_ptr()), AT_FILEEXTENSION, AL_USER) {
+                let s = pwstr.to_string().unwrap_or_default();
+                CoTaskMemFree(Some(pwstr.as_ptr() as *const core::ffi::c_void));
+                if !s.trim().is_empty() {
+                    return Some(s.trim().to_string());
+                }
+            }
+        }
+        let _ = IApplicationAssociationRegistration::IID;
+    }
+    current_fallback_progid(&ext_w)
+}
+
+fn current_fallback_progid(ext_w: &[u16]) -> Option<String> {
     use windows::Win32::UI::Shell::{ASSOCF_NONE, ASSOCSTR_PROGID, AssocQueryStringW};
     use windows::core::{PCWSTR, PWSTR};
-    let ext_w: Vec<u16> = format!(".{ext}")
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
     unsafe {
         let mut len: u32 = 256;
         let mut buf = vec![0u16; 256];
@@ -1014,34 +1184,162 @@ pub fn current_default_progid(ext: &str) -> Option<String> {
             let slice = &buf[..(len as usize).min(256)];
             let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
             let s = String::from_utf16_lossy(&slice[..end]);
-            if !s.is_empty() {
-                return Some(s);
+            if !s.trim().is_empty() {
+                return Some(s.trim().to_string());
             }
         }
     }
     None
 }
 
-/// 统计当前已经默认由「咔看」打开的扩展数量（以及哪些是咔看注册的 ProgID）。
-pub fn default_stats() -> (usize, usize) {
-    let mut count = 0usize;
-    let mut known_other: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for ext in ALL_EXTS {
-        if let Some(pid) = current_default_progid(ext) {
-            if pid.starts_with("KakaView.") {
-                count += 1;
-            } else {
-                known_other.insert(pid);
-            }
+/// 读取系统级（非 UserChoice）扩展默认 ProgID：HKCU\Software\Classes 优先，其次 HKLM\Software\Classes（即 HKCR 默认）。
+fn class_default_progid(ext: &str) -> Option<String> {
+    let key = normalize_ext(ext);
+    let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
+    let hklm = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE);
+    for root in [&hkcu, &hklm] {
+        if let Ok(k) = root.open_subkey(format!(r"{PROG_BASE}\.{key}"))
+            && let Ok(v) = k.get_value::<String, _>("")
+            && !v.trim().is_empty()
+        {
+            return Some(v.trim().to_string());
         }
     }
-    (count, ALL_EXTS.len())
+    None
+}
+
+pub fn progid_is_kakaview(p: &str) -> bool {
+    if p.starts_with("KakaView.") {
+        return true;
+    }
+    p.split_once('\\')
+        .is_some_and(|(dir, name)| {
+            dir.eq_ignore_ascii_case("Applications") && name.eq_ignore_ascii_case(APP_REG_NAME)
+        })
 }
 
 pub fn is_kakaview_default(ext: &str) -> bool {
     current_default_progid(ext)
-        .map(|p| p.starts_with("KakaView."))
+        .map(|p| progid_is_kakaview(&p))
         .unwrap_or(false)
+}
+
+/// 纯逻辑决策：取消「本软件内」时，对某扩展的类默认 ProgID 应做什么处理？
+/// 返回 `Some(Some(prog_id))` 表示把类默认写到 `prog_id`（非 KakaView），`Some(None)` 表示清空类默认（下次双击弹系统打开方式），
+/// `None` 表示保持原有非 KakaView 类默认不动（例如 `.ai` 原本就是 Illustrator）。
+fn class_default_override_for_release(
+    class_default: Option<&str>,
+    other_candidate: Option<&str>,
+) -> Option<Option<String>> {
+    match class_default {
+        Some(pid) if !progid_is_kakaview(pid) => None,
+        _ => Some(other_candidate.map(str::to_string)),
+    }
+}
+
+/// 当某格式仍默认由 KakaView 打开而用户取消了「本软件内」勾选时调用：
+/// 删除用户级 `UserChoice` 键（Windows 给卸载程序开放的标准清理权限，不篡改哈希值），让系统双击回退到其它软件。
+/// 若该扩展的系统类默认本身也是 KakaView，则一并把类默认改到 `OpenWithProgids` 里的其它软件（找不到则清空，弹系统打开方式）。
+pub fn release_kakaview_defaults_for_disabled(cfg: &crate::config::AppConfig) -> usize {
+    let mut released = 0usize;
+    let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
+    for ext in ALL_EXTS {
+        if cfg.is_format_enabled_in_app(ext) || !is_kakaview_default(ext) {
+            continue;
+        }
+        let uc_path = format!(
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.{ext}\UserChoice"
+        );
+        let deleted = hkcu.delete_subkey_all(&uc_path).is_ok();
+        let class_def = class_default_progid(ext);
+        let other = find_non_kakaview_open_with_prog(&hkcu, ext);
+        let mut wrote_class = false;
+        if let Some(target) = class_default_override_for_release(class_def.as_deref(), other.as_deref())
+            && let Ok((k, _)) = hkcu.create_subkey(format!(r"{PROG_BASE}\.{ext}"))
+        {
+            let val = target.unwrap_or_default();
+            if k.set_value("", &val).is_ok() {
+                wrote_class = true;
+            }
+        }
+        if deleted || wrote_class {
+            released += 1;
+        }
+    }
+    if released > 0 {
+        notify_assoc_changed();
+    }
+    released
+}
+fn find_non_kakaview_open_with_prog(hkcu: &winreg::RegKey, ext: &str) -> Option<String> {
+    let ok = hkcu
+        .open_subkey(format!(r"{PROG_BASE}\.{}\OpenWithProgids", normalize_ext(ext)))
+        .ok()?;
+    ok.enum_values()
+        .filter_map(|item| item.ok())
+        .map(|(name, _)| name)
+        .find(|name| !name.is_empty() && !progid_is_kakaview(name))
+}
+
+/// 某扩展当前默认程序的友好名称（优先用真实默认 ProgID 的 `FriendlyAppName` / 命令，避免哈希失效时的误报）。
+pub fn current_default_app_name(ext: &str) -> Option<String> {
+    use windows::Win32::UI::Shell::{ASSOCF_NONE, ASSOCSTR_FRIENDLYAPPNAME, AssocQueryStringW};
+    use windows::core::{PCWSTR, PWSTR};
+    let ext_w: Vec<u16> = format!(".{}", normalize_ext(ext))
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    if let Some(pid) = current_default_progid(ext) {
+        if progid_is_kakaview(&pid) {
+            return Some("KakaView".to_string());
+        }
+        let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
+        if let Ok(k) = hkcu.open_subkey(format!(r"{PROG_BASE}\{pid}"))
+            && let Ok(friendly) = k.get_value::<String, _>("FriendlyAppName")
+            && !friendly.trim().is_empty()
+        {
+            return Some(friendly.trim().to_string());
+        }
+        if let Ok(k) = hkcu.open_subkey(format!(r"{PROG_BASE}\{pid}\shell\open"))
+            && let Ok(friendly) = k.get_value::<String, _>("FriendlyAppName")
+            && !friendly.trim().is_empty()
+        {
+            return Some(friendly.trim().to_string());
+        }
+        if let Ok(k) = hkcu.open_subkey(format!(r"{PROG_BASE}\{pid}"))
+            && let Ok(label) = k.get_value::<String, _>("")
+            && !label.trim().is_empty()
+        {
+            return Some(label.trim().to_string());
+        }
+        return pid
+            .strip_prefix("Applications\\")
+            .unwrap_or(&pid)
+            .rsplit(['\\', '.'])
+            .next()
+            .map(|s| s.to_string());
+    }
+    unsafe {
+        let mut len: u32 = 256;
+        let mut buf = vec![0u16; 256];
+        let hr = AssocQueryStringW(
+            ASSOCF_NONE,
+            ASSOCSTR_FRIENDLYAPPNAME,
+            PCWSTR(ext_w.as_ptr()),
+            PCWSTR::null(),
+            Some(PWSTR(buf.as_mut_ptr())),
+            &mut len,
+        );
+        if hr.is_ok() && len > 0 {
+            let slice = &buf[..(len as usize).min(256)];
+            let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+            let s = String::from_utf16_lossy(&slice[..end]).trim().to_string();
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+    }
+    None
 }
 
 /// 调用微软官方接口打开「咔看」的默认应用设置页（Windows 10 1703+）。
@@ -1074,34 +1372,6 @@ pub fn open_settings_default_apps_fallback() -> Result<(), String> {
     crate::platform::open_url("ms-settings:defaultapps").map_err(|e| e.to_string())
 }
 
-/// 打开某扩展当前默认关联详情（用于帮助用户）
-pub fn format_association_summary() -> String {
-    let (n, total) = default_stats();
-    let menu = if is_context_menu_registered() {
-        "已开启"
-    } else {
-        "未开启"
-    };
-    format!("默认关联 {n}/{total} 种格式 · 右键菜单{menu}")
-}
-
-pub fn format_icon_group_for(path: &Path) -> u16 {
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    FORMAT_DEFS
-        .iter()
-        .find(|f| f.ext == ext)
-        .map(|f| f.icon_group_id)
-        .unwrap_or(2)
-}
-
-pub fn supported_count() -> usize {
-    decode::ALL_SUPPORTED_EXTS.len()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1109,7 +1379,7 @@ mod tests {
     #[test]
     fn all_exts_match_supported_and_format_defs() {
         assert_eq!(ALL_EXTS, decode::ALL_SUPPORTED_EXTS);
-        assert_eq!(supported_count(), decode::ALL_SUPPORTED_EXTS.len());
+        assert_eq!(ALL_EXTS.len(), decode::ALL_SUPPORTED_EXTS.len());
         for ext in ALL_EXTS {
             assert!(
                 FORMAT_DEFS.iter().any(|fd| fd.ext == *ext),
@@ -1121,6 +1391,107 @@ mod tests {
         assert!(ALL_EXTS.contains(&"avif"));
         assert!(ALL_EXTS.contains(&"psd"));
         assert!(ALL_EXTS.contains(&"pdf"));
+    }
+
+    #[test]
+    fn format_groups_cover_all_exts_exactly_once() {
+        let mut seen = std::collections::HashSet::new();
+        for group in FORMAT_GROUPS {
+            assert!(!group.exts.is_empty());
+            for ext in group.exts {
+                assert!(ALL_EXTS.contains(ext), "未知扩展 .{ext}");
+                assert!(seen.insert(*ext), "扩展 .{ext} 在分组中重复");
+            }
+        }
+        assert_eq!(seen.len(), ALL_EXTS.len());
+        for ext in ALL_EXTS {
+            assert!(seen.contains(ext), "扩展 .{ext} 未归入任何分组");
+        }
+    }
+
+    #[test]
+    fn format_def_lookup_and_enabled_exts_respect_config() {
+        assert_eq!(format_def_for(".PSD").map(|fd| fd.prog_id), Some("KakaView.PSD"));
+        assert_eq!(prog_id_for_ext("Jpg"), Some("KakaView.JPG"));
+        assert!(format_def_for("unknownext").is_none());
+        assert_eq!(enabled_format_exts(&crate::config::AppConfig::default()).len(), ALL_EXTS.len());
+
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.set_format_enabled_in_app(".ai", false);
+        cfg.set_format_enabled_in_app("PDF", false);
+        let enabled = enabled_format_exts(&cfg);
+        assert!(!enabled.contains(&"ai"));
+        assert!(!enabled.contains(&"pdf"));
+        assert_eq!(enabled.len(), ALL_EXTS.len() - 2);
+    }
+
+    #[test]
+    fn sample_file_for_open_with_prefers_real_file_and_falls_back_to_placeholder() {
+        let dir = std::env::temp_dir().join(format!(
+            "kakaview-assoc-sample-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let real_dir = dir.join("real");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let real = real_dir.join("art.ai");
+        std::fs::write(&real, b"%PDF-1.4").unwrap();
+        assert_eq!(
+            sample_file_for_open_with(&dir.join("tmp"), "ai", Some(&real)),
+            Some(real)
+        );
+        let placeholder = sample_file_for_open_with(&dir.join("tmp"), "AI", None).unwrap();
+        assert!(placeholder.is_file());
+        assert_eq!(
+            placeholder.extension().and_then(|e| e.to_str()),
+            Some("ai")
+        );
+        assert_eq!(std::fs::metadata(&placeholder).unwrap().len(), 0);
+        assert!(sample_file_for_open_with(&dir.join("tmp"), "a/b", None).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn progid_matching_covers_prog_and_app_reg_names() {
+        assert!(progid_is_kakaview("KakaView.AI"));
+        assert!(progid_is_kakaview("Applications\\kakaview.exe"));
+        assert!(progid_is_kakaview("applications\\KAKAVIEW.EXE"));
+        assert!(!progid_is_kakaview("Photoshop.ai"));
+        assert!(!progid_is_kakaview("Applications\\other_kakaview.exe"));
+    }
+
+    #[test]
+    fn class_default_override_keeps_other_apps_and_only_replaces_kakaview() {
+        assert_eq!(
+            class_default_override_for_release(Some("Adobe.Illustrator.29"), Some("Other.App")),
+            None,
+            "existing Illustrator class default must be preserved"
+        );
+        assert_eq!(
+            class_default_override_for_release(Some("KakaView.AI"), Some("Adobe.Illustrator.29")),
+            Some(Some("Adobe.Illustrator.29".to_string()))
+        );
+        assert_eq!(
+            class_default_override_for_release(None, None),
+            Some(None)
+        );
+    }
+
+    #[test]
+    fn find_non_kakaview_open_with_prog_picks_other_app() {
+        let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
+        let ext = "kvqautestpickprog";
+        let path = format!(r"{PROG_BASE}\.{ext}\OpenWithProgids");
+        if let Ok((k, _)) = hkcu.create_subkey(&path) {
+            k.set_value("KakaView.AI", &"").unwrap();
+            k.set_value("Adobe.Illustrator.29", &"").unwrap();
+            let got = find_non_kakaview_open_with_prog(&hkcu, ext);
+            assert_eq!(got.as_deref(), Some("Adobe.Illustrator.29"));
+            hkcu.delete_subkey_all(format!(r"{PROG_BASE}\.{ext}")).ok();
+        }
     }
 
     #[test]

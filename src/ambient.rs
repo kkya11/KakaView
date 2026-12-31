@@ -43,7 +43,10 @@ pub struct AmbientBg {
 
 enum BgRequest {
     File(PathBuf),
-    Memory { key: String, rgba: Arc<image::RgbaImage> },
+    Memory {
+        key: String,
+        rgba: Arc<image::RgbaImage>,
+    },
 }
 
 struct BgResult {
@@ -61,34 +64,47 @@ impl AmbientBg {
             .spawn(move || {
                 while let Ok(req) = req_rx.recv() {
                     let mut latest = req;
-                    while let Ok(next) = req_rx.try_recv() {
-                        latest = next;
-                    }
-                    let (key, rgba) = match latest {
-                        BgRequest::File(path) => {
-                            let key = format!("file:{}", path.to_string_lossy());
-                            match load_small_rgba(&path) {
-                                Some(img) => (key, img),
-                                None => continue,
-                            }
+                    loop {
+                        while let Ok(next) = req_rx.try_recv() {
+                            latest = next;
                         }
-                        BgRequest::Memory { key, rgba } => (key, make_small_from_view(&rgba)),
-                    };
-                    // Premultiply alpha over opaque base so transparent PNGs do not halo
-                    let flat = flatten_on_base(&rgba);
-                    let small = image::DynamicImage::ImageRgba8(flat)
-                        .thumbnail(BLUR_EDGE, BLUR_EDGE)
-                        .to_rgba8();
-                    let blurred = image::imageops::blur(&small, BLUR_SIGMA);
-                    let light = cool_duotone(&blurred);
-                    if res_tx
-                        .send(BgResult {
-                            key,
-                            rgba: blurred,
-                            light,
-                        })
-                        .is_err()
-                    {
+                        let computed = match &latest {
+                            BgRequest::File(path) => {
+                                let key = format!("file:{}", path.to_string_lossy());
+                                load_small_rgba(path).map(|img| (key, img))
+                            }
+                            BgRequest::Memory { key, rgba } => {
+                                Some((key.clone(), make_small_from_view(rgba)))
+                            }
+                        };
+                        let Some((key, rgba)) = computed else {
+                            break;
+                        };
+                        // Premultiply alpha over opaque base so transparent PNGs do not halo
+                        let flat = flatten_on_base(&rgba);
+                        let small = image::DynamicImage::ImageRgba8(flat)
+                            .thumbnail(BLUR_EDGE, BLUR_EDGE)
+                            .to_rgba8();
+                        let blurred = image::imageops::blur(&small, BLUR_SIGMA);
+                        let light = cool_duotone(&blurred);
+                        let mut has_newer = false;
+                        while let Ok(next) = req_rx.try_recv() {
+                            latest = next;
+                            has_newer = true;
+                        }
+                        if has_newer {
+                            continue;
+                        }
+                        if res_tx
+                            .send(BgResult {
+                                key,
+                                rgba: blurred,
+                                light,
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
                         break;
                     }
                 }
@@ -187,7 +203,8 @@ impl AmbientBg {
                 born: Instant::now(),
             });
         }
-        let pending = self.current.as_ref().map(|f| f.key.as_str()) != self.requested_key.as_deref();
+        let pending =
+            self.current.as_ref().map(|f| f.key.as_str()) != self.requested_key.as_deref();
         let animating = self.outgoing.is_some()
             || self
                 .current
@@ -349,17 +366,47 @@ fn load_small_rgba(path: &Path) -> Option<image::RgbaImage> {
     if let Some(c) = crate::thumb_cache::load(path, 0, 288) {
         return Some(c);
     }
-    if let Some(d) = crate::fast_preview::jpeg_thumbnail(path)
-        .or_else(|| crate::fast_preview::png_thumbnail(path))
-    {
-        return Some(image::imageops::thumbnail(
-            d.rgba.as_ref(),
-            BLUR_EDGE,
-            BLUR_EDGE,
-        ));
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if matches!(ext.as_str(), "psd" | "psb") {
+        if let Some(d) = crate::psd_preview::embedded_preview(path) {
+            return Some(image::imageops::thumbnail(
+                d.rgba.as_ref(),
+                BLUR_EDGE,
+                BLUR_EDGE,
+            ));
+        }
+        if let Some(img) = crate::psd_rows::PsdRowReader::open(path)
+            .ok()
+            .filter(|r| r.has_real_merged_data())
+            .and_then(|mut r| r.decode_fit_rgba(320, || true).ok())
+        {
+            return Some(image::imageops::thumbnail(&img, BLUR_EDGE, BLUR_EDGE));
+        }
+        return None;
+    }
+    if matches!(ext.as_str(), "jpg" | "jpeg" | "png") {
+        if let Some(d) = crate::fast_preview::jpeg_thumbnail(path)
+            .or_else(|| crate::fast_preview::png_thumbnail(path))
+        {
+            return Some(image::imageops::thumbnail(
+                d.rgba.as_ref(),
+                BLUR_EDGE,
+                BLUR_EDGE,
+            ));
+        }
+    }
+    if !matches!(
+        ext.as_str(),
+        "jpg" | "jpeg" | "bmp" | "gif" | "webp" | "ico" | "tga"
+    ) {
+        return None;
     }
     let mut limits = image::Limits::default();
-    limits.max_alloc = Some(512 * 1024 * 1024);
+    limits.max_alloc = Some(128 * 1024 * 1024);
     let mut reader = image::ImageReader::open(path)
         .ok()?
         .with_guessed_format()
@@ -367,16 +414,13 @@ fn load_small_rgba(path: &Path) -> Option<image::RgbaImage> {
     reader.limits(limits);
     let decoder = reader.into_decoder().ok()?;
     let (w, h) = image::ImageDecoder::dimensions(&decoder);
-    if u64::from(w) * u64::from(h) > 64_000_000 {
+    if u64::from(w) * u64::from(h) > 16_000_000 {
         return None;
     }
-    if image::ImageDecoder::total_bytes(&decoder) > 512 * 1024 * 1024 {
+    if image::ImageDecoder::total_bytes(&decoder) > 128 * 1024 * 1024 {
         return None;
     }
     let img = image::DynamicImage::from_decoder(decoder).ok()?;
-    let img = crate::decode::apply_exif_orientation(
-        img,
-        crate::exif_meta::exif_orientation(path),
-    );
+    let img = crate::decode::apply_exif_orientation(img, crate::exif_meta::exif_orientation(path));
     Some(img.thumbnail(BLUR_EDGE, BLUR_EDGE).to_rgba8())
 }

@@ -370,8 +370,6 @@ impl QaDriver {
                                     .unwrap_or_else(|| PathBuf::from("."))
                                     .join(format!("qa_export_preview.{ext}"));
                                 let page = app.st.page;
-                                let layer = app.st.selected_layer;
-                                let layer_set = app.st.psd_overlay_layers.clone();
                                 let kind = app
                                     .st
                                     .kind
@@ -406,14 +404,6 @@ impl QaDriver {
                                             )
                                             .to_rgba8()
                                         })
-                                } else if let Some(indices) = layer_set.filter(|v| !v.is_empty()) {
-                                    kakaview_core::decode::decode_psd_layers_composite(
-                                        &path, &indices, &|| true,
-                                    )
-                                    .map(|d| d.rgba.as_ref().clone())
-                                } else if let Some(li) = layer.filter(|_| kind == FileKind::Psd) {
-                                    kakaview_core::decode::decode_any(&path, page, true, Some(li))
-                                        .map(|d| d.rgba.as_ref().clone())
                                 } else {
                                     kakaview_core::decode::decode_uncapped(
                                         &path, page, kind, 0, &|| true,
@@ -461,6 +451,13 @@ impl QaDriver {
                                 }
                             }
                             continue;
+                        }
+                        "open_assoc" => {
+                            app.assoc_open = true;
+                            app.settings_open = false;
+                        }
+                        "close_assoc" => {
+                            app.assoc_open = false;
                         }
                         "quit" => {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);

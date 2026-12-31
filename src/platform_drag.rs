@@ -176,7 +176,7 @@ fn duplicate_medium(source: &STGMEDIUM) -> Result<STGMEDIUM> {
 }
 
 fn decode_drag_pixels(path: &Path, source: DragPixelSource) -> Option<Arc<RgbaImage>> {
-    let original = crate::decode::decode_for_clipboard(path, source.page, source.layer)
+    let original = crate::decode::decode_for_clipboard(path, source.page)
         .ok()?
         .rgba;
     let longest = original.width().max(original.height());

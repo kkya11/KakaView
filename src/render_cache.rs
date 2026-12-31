@@ -181,7 +181,7 @@ fn read_entry(file: &mut File, edge: u32, expected_kind: FileKind) -> Option<Dec
         5 => FileKind::AiPdf,
         _ => return None,
     };
-    let layer_count = read_u32(file).ok()? as usize;
+    read_u32(file).ok()?;
     let channels = read_u16(file).ok()?;
     let icc_present = read_u8(file).ok()? != 0;
     let color_mode = read_text(file).ok()?;
@@ -215,13 +215,11 @@ fn read_entry(file: &mut File, edge: u32, expected_kind: FileKind) -> Option<Dec
             color_mode,
             bit_depth,
             dpi,
-            layer_count,
             channels,
             icc_present,
             extra,
         },
         kind,
-        layers: Vec::new(),
         gif_frames: Vec::new(),
     })
 }
@@ -280,7 +278,7 @@ pub fn store_for_stamp(
             FileKind::AiPdf => 5,
             _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "类型不支持")),
         }])?;
-        file.write_all(&(decoded.meta.layer_count.min(u32::MAX as usize) as u32).to_le_bytes())?;
+        file.write_all(&0u32.to_le_bytes())?;
         file.write_all(&decoded.meta.channels.to_le_bytes())?;
         file.write_all(&[u8::from(decoded.meta.icc_present)])?;
         write_text(&mut file, &decoded.meta.color_mode)?;
@@ -412,7 +410,6 @@ mod tests {
             rgba: Arc::new(rgba.clone()),
             meta: FileMeta { width: 16, height: 16, page_count: 1, ..Default::default() },
             kind: FileKind::Raster,
-            layers: Vec::new(),
             gif_frames: Vec::new(),
         };
         let old_key = cache_file_for_stamp(&src, 0, MAX_EDGE, FileKind::Raster, old_stamp).unwrap();

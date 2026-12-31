@@ -1,6 +1,5 @@
 use std::path::{Path, PathBuf};
 
-use kakaview_core::decode::FileKind;
 use kakaview_core::icons::{self, Icon};
 use kakaview_core::state::{ThumbKey, ThumbStripMode};
 use kakaview_core::{platform, theme, widgets};
@@ -510,15 +509,6 @@ impl super::KakaViewApp {
             ),
             ThumbStripMode::Files => ("缩略图", self.st.files.len().to_string()),
             ThumbStripMode::Pages => ("页码", self.st.page_count.to_string()),
-            ThumbStripMode::Layers => (
-                "图层",
-                self.st
-                    .layers
-                    .iter()
-                    .filter(|l| !l.is_group)
-                    .count()
-                    .to_string(),
-            ),
         };
 
         egui::Area::new(Id::new("overlay-thumb-drawer-area"))
@@ -603,18 +593,9 @@ impl super::KakaViewApp {
                 );
 
                 let has_pages = self.st.page_count > 1;
-                let has_layers = !self.st.layers.is_empty();
-                let is_psd_file = matches!(self.st.kind, Some(FileKind::Psd));
-                let show_layer_tab = has_layers || is_psd_file;
-                if has_pages || show_layer_tab {
-                    let mut tabs: Vec<(ThumbStripMode, &str)> =
-                        vec![(ThumbStripMode::Files, "图片")];
-                    if has_pages {
-                        tabs.push((ThumbStripMode::Pages, "页码"));
-                    }
-                    if show_layer_tab {
-                        tabs.push((ThumbStripMode::Layers, "图层"));
-                    }
+                if has_pages {
+                    let tabs: Vec<(ThumbStripMode, &str)> =
+                        vec![(ThumbStripMode::Files, "图片"), (ThumbStripMode::Pages, "页码")];
                     let track = Rect::from_min_size(
                         pos2(drawer_rect.min.x + 12.0, body_top + 8.0),
                         vec2(w - 24.0, 28.0),
@@ -675,13 +656,12 @@ impl super::KakaViewApp {
                         StrokeKind::Inside,
                     );
                     panel.ctx().data_mut(|d| d.remove_temp::<usize>(Id::new("thumb-seg-hover")));
-                    for (i, (m, label)) in tabs.iter().enumerate() {
+                    for (i, (_, label)) in tabs.iter().enumerate() {
                         let r = Rect::from_min_size(
                             pos2(track.min.x + inset + i as f32 * seg_w, track.min.y + inset),
                             vec2(seg_w, track.height() - inset * 2.0),
                         );
                         let sel = i == selected_idx;
-                        let layer_empty = *m == ThumbStripMode::Layers && !has_layers;
                         panel.painter().text(
                             r.center(),
                             Align2::CENTER_CENTER,
@@ -691,9 +671,7 @@ impl super::KakaViewApp {
                             } else {
                                 theme::font_regular(11.0)
                             },
-                            if layer_empty && !sel {
-                                pal.faint
-                            } else if sel {
+                            if sel {
                                 pal.ink
                             } else {
                                 pal.muted
@@ -878,12 +856,10 @@ impl super::KakaViewApp {
                 let sel_pos = match mode {
                     ThumbStripMode::Files => self.st.current_idx,
                     ThumbStripMode::Pages => Some(self.st.page),
-                    ThumbStripMode::Layers => Some(self.st.selected_layer.map(|l| l + 1).unwrap_or(0)),
                 };
                 let mode_tag = match mode {
                     ThumbStripMode::Files => 0u8,
                     ThumbStripMode::Pages => 1u8,
-                    ThumbStripMode::Layers => 2u8,
                 };
                 let sel_key = (mode_tag, sel_pos, self.st.current_path().map(|p| p.to_path_buf()));
                 let sel_id = Id::new("overlay-thumb-sel-key");
@@ -1208,7 +1184,7 @@ impl super::KakaViewApp {
                                         && resp.total_drag_delta().unwrap_or_default().length()
                                             > 10.0
                                     {
-                                        let result = self.st.trigger_thumb_drag(&path, 0, None);
+                                        let result = self.st.trigger_thumb_drag(&path, 0);
                                         self.finish_drag(ui.ctx(), result);
                                     }
                                     enum RowMenuAction {
@@ -1471,513 +1447,7 @@ impl super::KakaViewApp {
                                 });
                         }
                     }
-                    ThumbStripMode::Layers => {
-                        self.st.ensure_psd_collapse_initialized();
-                        let cur_path = self
-                            .st
-                            .current_path()
-                            .map(Path::to_path_buf)
-                            .unwrap_or_default();
-                        struct LayerRowItem {
-                            index: usize,
-                            name: String,
-                            depth: usize,
-                            visible: bool,
-                            is_group: bool,
-                            collapsed: bool,
-                            checked: bool,
-                            partial: bool,
-                            group_total: usize,
-                            group_checked: usize,
-                        }
-                        let has_groups = self.st.layers.iter().any(|l| l.is_group);
-                        let layer_items: Vec<LayerRowItem> = {
-                            let layers = &self.st.layers;
-                            let mut skip_depths: Vec<usize> = Vec::new();
-                            let mut items = Vec::with_capacity(layers.len());
-                            for l in layers {
-                                while skip_depths.last().is_some_and(|&d| l.depth <= d) {
-                                    skip_depths.pop();
-                                }
-                                if !skip_depths.is_empty() {
-                                    continue;
-                                }
-                                let is_collapsed = l.is_group
-                                    && self.st.psd_collapsed_groups.contains(&l.index);
-                                if is_collapsed {
-                                    skip_depths.push(l.depth);
-                                }
-                                if l.is_group {
-                                    let desc = kakaview_core::decode::psd_group_pixel_descendants(
-                                        layers, l.index,
-                                    );
-                                    let total = desc.len();
-                                    let gc = desc
-                                        .iter()
-                                        .filter(|idx| {
-                                            self.st.psd_checked_layers.contains(idx)
-                                        })
-                                        .count();
-                                    items.push(LayerRowItem {
-                                        index: l.index,
-                                        name: l.name.clone(),
-                                        depth: l.depth,
-                                        visible: l.visible,
-                                        is_group: true,
-                                        collapsed: is_collapsed,
-                                        checked: total > 0 && gc == total,
-                                        partial: gc > 0 && gc < total,
-                                        group_total: total,
-                                        group_checked: gc,
-                                    });
-                                } else {
-                                    let c = self.st.psd_checked_layers.contains(&l.index);
-                                    items.push(LayerRowItem {
-                                        index: l.index,
-                                        name: l.name.clone(),
-                                        depth: l.depth,
-                                        visible: l.visible,
-                                        is_group: false,
-                                        collapsed: false,
-                                        checked: c,
-                                        partial: false,
-                                        group_total: 0,
-                                        group_checked: usize::from(c),
-                                    });
-                                }
-                            }
-                            items
-                        };
-                        let toolbar_h = 30.0;
-                        let bar = Rect::from_min_max(
-                            pos2(drawer_rect.min.x + 12.0, body_top + 2.0),
-                            pos2(drawer_rect.max.x - 12.0, body_top + 2.0 + toolbar_h),
-                        );
-                        panel.painter().text(
-                            pos2(bar.min.x + 2.0, bar.center().y),
-                            Align2::LEFT_CENTER,
-                            "点眼睛叠加图层",
-                            theme::font_regular(11.0),
-                            pal.muted,
-                        );
-                        let reset_rect = Rect::from_center_size(
-                            pos2(bar.max.x - 32.0, bar.center().y),
-                            vec2(56.0, 24.0),
-                        );
-                        let all_rect = Rect::from_center_size(
-                            pos2(bar.max.x - 82.0, bar.center().y),
-                            vec2(34.0, 24.0),
-                        );
-                        let fold_all_rect = Rect::from_center_size(
-                            pos2(bar.max.x - 131.0, bar.center().y),
-                            vec2(52.0, 24.0),
-                        );
-                        let reset_resp = panel.interact(
-                            reset_rect,
-                            Id::new("layer-toolbar-reset"),
-                            Sense::click(),
-                        );
-                        let all_resp = panel.interact(
-                            all_rect,
-                            Id::new("layer-toolbar-all"),
-                            Sense::click(),
-                        );
-                        let fold_all_resp = if has_groups {
-                            Some(panel.interact(
-                                fold_all_rect,
-                                Id::new("layer-toolbar-fold-all"),
-                                Sense::click(),
-                            ))
-                        } else {
-                            None
-                        };
-                        if all_resp.hovered() {
-                            panel
-                                .painter()
-                                .rect_filled(all_rect, CornerRadius::same(5), pal.surface_hover);
-                        }
-                        if reset_resp.hovered() {
-                            panel
-                                .painter()
-                                .rect_filled(reset_rect, CornerRadius::same(5), pal.surface_hover);
-                        }
-                        panel.painter().text(
-                            all_rect.center(),
-                            Align2::CENTER_CENTER,
-                            "全选",
-                            theme::font_medium(11.0),
-                            if all_resp.hovered() { pal.ink } else { pal.muted },
-                        );
-                        panel.painter().text(
-                            reset_rect.center(),
-                            Align2::CENTER_CENTER,
-                            "重置合成",
-                            theme::font_medium(11.0),
-                            if reset_resp.hovered() { pal.ink } else { pal.muted },
-                        );
-                        let all_groups_collapsed = self.st.psd_all_groups_collapsed();
-                        if let Some(resp) = &fold_all_resp {
-                            if resp.hovered() {
-                                panel.painter().rect_filled(
-                                    fold_all_rect,
-                                    CornerRadius::same(5),
-                                    pal.surface_hover,
-                                );
-                            }
-                            panel.painter().text(
-                                fold_all_rect.center(),
-                                Align2::CENTER_CENTER,
-                                if all_groups_collapsed { "全部展开" } else { "全部收起" },
-                                theme::font_medium(11.0),
-                                if resp.hovered() { pal.ink } else { pal.muted },
-                            );
-                        }
-                        if all_resp.clicked() {
-                            self.st.set_all_layers_checked(true);
-                        }
-                        if reset_resp.clicked() {
-                            self.st.set_all_layers_checked(false);
-                            self.st.select_psd_layer(None);
-                        }
-                        if let Some(resp) = &fold_all_resp {
-                            if resp.clicked() {
-                                self.st.set_all_psd_groups_collapsed(!all_groups_collapsed);
-                            }
-                        }
 
-                        let layer_list_rect = Rect::from_min_max(
-                            pos2(list_rect.min.x, bar.max.y + 4.0),
-                            list_rect.max,
-                        );
-                        if layer_items.is_empty() {
-                            let is_psd = matches!(self.st.kind, Some(FileKind::Psd));
-                            let msg = if self.st.loading && is_psd {
-                                "正在读取图层…"
-                            } else if is_psd {
-                                "快速预览未读取图层（≥256MB 或超 1600 万像素）"
-                            } else {
-                                "当前格式不支持图层预览"
-                            };
-                            draw_empty_list_hint(&mut body, layer_list_rect, Icon::Layers, msg, None);
-                        } else {
-                            let mut layer_body = panel.new_child(
-                                egui::UiBuilder::new().max_rect(layer_list_rect),
-                            );
-                            layer_body.set_clip_rect(layer_list_rect);
-                            layer_body.spacing_mut().scroll.bar_width = 4.0;
-                            layer_body.spacing_mut().scroll.bar_inner_margin = 1.0;
-                            layer_body.spacing_mut().scroll.bar_outer_margin = 1.0;
-                            let layer_total = layer_items.len() + 1;
-                            egui::ScrollArea::vertical()
-                                .id_salt("overlay-thumb-layers")
-                                .auto_shrink([false, false])
-                                .show(&mut layer_body, |ui| {
-                                    ui.spacing_mut().item_spacing = vec2(0.0, 4.0);
-                                    ui.add_space(2.0);
-                                    let overlay_on = self.st.psd_overlay_layers.is_some();
-                                    let selected_layer = self.st.selected_layer;
-                                    let layer_row_h = 56.0;
-                                    for idx in 0..layer_total {
-                                        let item = if idx == 0 {
-                                            None
-                                        } else {
-                                            layer_items.get(idx - 1)
-                                        };
-                                        let row_selected = if let Some(it) = item {
-                                            selected_layer == Some(it.index) && !overlay_on
-                                        } else {
-                                            selected_layer.is_none() && !overlay_on
-                                        };
-                                        let (row, _) = ui.allocate_exact_size(
-                                            vec2(ui.available_width(), layer_row_h),
-                                            Sense::hover(),
-                                        );
-                                        if !ui.is_rect_visible(row) {
-                                            continue;
-                                        }
-                                        let li = item.map(|it| it.index);
-                                        let checked = item.map(|it| it.checked).unwrap_or(false);
-                                        let is_group = item.map(|it| it.is_group).unwrap_or(false);
-                                        let depth_indent = item
-                                            .map(|it| (it.depth.min(4) as f32 * 12.0).min(48.0))
-                                            .unwrap_or(0.0);
-                                        let thumb_left = if li.is_some() {
-                                            25.0 + depth_indent
-                                        } else {
-                                            5.0
-                                        };
-                                        let thumb = Rect::from_center_size(
-                                            pos2(
-                                                row.min.x + thumb_left + 26.0,
-                                                row.center().y,
-                                            ),
-                                            vec2(52.0, 42.0),
-                                        );
-                                        let row_id = if let Some(it) = item {
-                                            Id::new(("overlay-thumb-layer", it.index))
-                                        } else {
-                                            Id::new("overlay-thumb-layer-merged")
-                                        };
-                                        let row_resp = ui.interact(row, row_id, Sense::click());
-
-                                        if row_selected {
-                                            paint_selection_rect(
-                                                ui.painter(),
-                                                row,
-                                                1.0,
-                                                &pal,
-                                            );
-                                        } else if row_resp.hovered() {
-                                            ui.painter().rect_filled(
-                                                row,
-                                                CornerRadius::same(9),
-                                                pal.surface_hover,
-                                            );
-                                        }
-
-                                        if let Some(lidx) = li {
-                                            if let Some(it) = item {
-                                                let eye_rect = Rect::from_center_size(
-                                                    pos2(row.min.x + 13.0, row.center().y),
-                                                    vec2(22.0, 28.0),
-                                                );
-                                                let eye_resp = ui.interact(
-                                                    eye_rect,
-                                                    Id::new(("overlay-thumb-layer-eye", lidx)),
-                                                    Sense::click(),
-                                                );
-                                                let fold_rect = Rect::from_min_max(
-                                                    pos2(thumb.min.x, row.min.y),
-                                                    pos2(thumb.max.x + 18.0, row.max.y),
-                                                );
-                                                let fold_resp = if is_group {
-                                                    Some(ui.interact(
-                                                        fold_rect,
-                                                        Id::new((
-                                                            "overlay-thumb-layer-fold",
-                                                            lidx,
-                                                        )),
-                                                        Sense::click(),
-                                                    ))
-                                                } else {
-                                                    None
-                                                };
-                                                if eye_resp.hovered() {
-                                                    ui.painter().rect_filled(
-                                                        eye_rect,
-                                                        CornerRadius::same(6),
-                                                        pal.surface_hover,
-                                                    );
-                                                }
-                                                let eye_on = checked || it.partial;
-                                                icons::draw(
-                                                    ui.painter(),
-                                                    if eye_on {
-                                                        Icon::Eye
-                                                    } else {
-                                                        Icon::EyeOff
-                                                    },
-                                                    eye_rect.center(),
-                                                    15.0,
-                                                    if checked {
-                                                        pal.ink
-                                                    } else {
-                                                        pal.muted
-                                                    },
-                                                );
-                                                if eye_resp.hovered() {
-                                                    ui.ctx().set_cursor_icon(
-                                                        CursorIcon::PointingHand,
-                                                    );
-                                                }
-                                                let eye_tip = if is_group {
-                                                    format!(
-                                                        "整组参与叠加（当前已勾 {} / {} 层）",
-                                                        it.group_checked, it.group_total
-                                                    )
-                                                } else {
-                                                    "勾选参与多图层叠加合成".to_string()
-                                                };
-                                                let _ = drawer_tooltip(
-                                                    eye_resp.clone(),
-                                                    &eye_tip,
-                                                    "",
-                                                );
-                                                if eye_resp.clicked() {
-                                                    if is_group {
-                                                        self.st.toggle_psd_group_checked(lidx);
-                                                    } else {
-                                                        self.st.toggle_layer_checked(lidx);
-                                                    }
-                                                }
-
-                                                if is_group {
-                                                    if let Some(fresp) = &fold_resp {
-                                                        if fresp.hovered() {
-                                                            ui.painter().rect_filled(
-                                                                fold_rect,
-                                                                CornerRadius::same(6),
-                                                                pal.surface_hover,
-                                                            );
-                                                        }
-                                                    }
-                                                    ui.painter().rect_filled(
-                                                        thumb,
-                                                        CornerRadius::same(5),
-                                                        pal.thumb_placeholder,
-                                                    );
-                                                    icons::draw(
-                                                        ui.painter(),
-                                                        if it.collapsed {
-                                                            Icon::Folder
-                                                        } else {
-                                                            Icon::FolderOpen
-                                                        },
-                                                        thumb.center(),
-                                                        23.0,
-                                                        if it.visible { pal.muted } else { pal.faint },
-                                                    );
-                                                    icons::draw(
-                                                        ui.painter(),
-                                                        if it.collapsed {
-                                                            Icon::ChevronRight
-                                                        } else {
-                                                            Icon::ChevronDown
-                                                        },
-                                                        pos2(thumb.max.x + 10.0, row.center().y),
-                                                        12.0,
-                                                        pal.muted,
-                                                    );
-                                                    if let Some(fresp) = fold_resp {
-                                                        if fresp.hovered() {
-                                                            ui.ctx().set_cursor_icon(
-                                                                CursorIcon::PointingHand,
-                                                            );
-                                                        }
-                                                        let _ = drawer_tooltip(
-                                                            fresp.clone(),
-                                                            if it.collapsed {
-                                                                "展开这个图层组（单击组名只看这一组）"
-                                                            } else {
-                                                                "收起这个图层组（单击组名只看这一组）"
-                                                            },
-                                                            "",
-                                                        );
-                                                        if fresp.clicked() {
-                                                            self.st.toggle_psd_group_collapsed(lidx);
-                                                        }
-                                                    }
-                                                } else {
-                                                    let tex =
-                                                        self.st.layer_thumb_texture(&cur_path, lidx);
-                                                    paint_thumb_box(
-                                                        ui.painter(),
-                                                        thumb,
-                                                        tex.as_ref(),
-                                                        false,
-                                                        row_resp.hovered(),
-                                                        &pal,
-                                                    );
-                                                }
-                                            }
-                                        }
-
-                                        let (label, subtitle, text_x) = if let Some(it) = item {
-                                            let sub = if it.is_group {
-                                                if it.visible {
-                                                    format!(
-                                                        "图层组 · 已勾 {}/{} 层",
-                                                        it.group_checked, it.group_total
-                                                    )
-                                                } else {
-                                                    format!(
-                                                        "组已隐藏 · 已勾 {}/{} 层",
-                                                        it.group_checked, it.group_total
-                                                    )
-                                                }
-                                            } else if !it.visible {
-                                                "隐藏层 · 点眼睛可叠加".to_string()
-                                            } else {
-                                                "单击单看 · 眼睛可叠加".to_string()
-                                            };
-                                            let tx = thumb.max.x
-                                                + if it.is_group { 20.0 } else { 8.0 };
-                                            (it.name.clone(), sub, tx)
-                                        } else {
-                                            (
-                                                "原图合成".to_string(),
-                                                "显示完整合成图".to_string(),
-                                                thumb.max.x + 8.0,
-                                            )
-                                        };
-                                        if idx == 0 {
-                                            let tex = self.st.composite_thumb_texture();
-                                            paint_thumb_box(
-                                                ui.painter(),
-                                                thumb,
-                                                tex.as_ref(),
-                                                false,
-                                                row_resp.hovered(),
-                                                &pal,
-                                            );
-                                        }
-                                        let text_w = (row.max.x - 8.0 - text_x).max(20.0);
-                                        let text_col = if item.map(|it| it.visible).unwrap_or(true)
-                                        {
-                                            pal.ink
-                                        } else {
-                                            pal.muted
-                                        };
-                                        ui.painter().text(
-                                            pos2(text_x, row.center().y - 9.0),
-                                            Align2::LEFT_CENTER,
-                                            ellipsize_middle(
-                                                ui.painter(),
-                                                &label,
-                                                theme::font_regular(11.5),
-                                                text_w,
-                                            ),
-                                            if row_selected || checked {
-                                                theme::font_medium(11.5)
-                                            } else {
-                                                theme::font_regular(11.5)
-                                            },
-                                            text_col,
-                                        );
-                                        ui.painter().text(
-                                            pos2(text_x, row.center().y + 11.0),
-                                            Align2::LEFT_CENTER,
-                                            ellipsize_middle(
-                                                ui.painter(),
-                                                &subtitle,
-                                                theme::font_caption(),
-                                                text_w,
-                                            ),
-                                            theme::font_caption(),
-                                            pal.muted,
-                                        );
-
-                                        let row_tip = if is_group {
-                                            format!(
-                                                "{label}\n单击单独查看这一组；点眼睛叠加整组；点文件夹或箭头展开/收起"
-                                            )
-                                        } else {
-                                            format!(
-                                                "{label}\n单击单独查看此图层；点左侧眼睛图标可自由组合多个图层叠加显示"
-                                            )
-                                        };
-                                        let _ = drawer_tooltip(
-                                            row_resp.clone(),
-                                            &row_tip,
-                                            "",
-                                        );
-                                        if row_resp.clicked() {
-                                            self.st.select_psd_layer(li);
-                                        }
-                                    }
-                                });
-                        }
-                    }
                 }
             });
     }
@@ -2276,8 +1746,6 @@ impl super::KakaViewApp {
             }
         };
         let page = self.st.page;
-        let layer_count = self.st.layers.iter().filter(|l| !l.is_group).count();
-        let group_count = self.st.layers.iter().filter(|l| l.is_group).count();
         let tags = self.st.config.tags_for(&path);
 
         egui::Area::new(Id::new("overlay-info-drawer-area"))
@@ -2429,17 +1897,6 @@ impl super::KakaViewApp {
                         }
                         if page_count > 1 {
                             kv_row(ui, "页码", &format!("第 {} / {} 页", page + 1, page_count));
-                        }
-                        if layer_count > 0 {
-                            if group_count > 0 {
-                                kv_row(
-                                    ui,
-                                    "图层",
-                                    &format!("{} 层 · {} 组", layer_count, group_count),
-                                );
-                            } else {
-                                kv_row(ui, "图层", &format!("{} 个", layer_count));
-                            }
                         }
                         if let Some(note) = &extra_note {
                             kv_row(ui, "说明", note);
@@ -3148,7 +2605,6 @@ mod tests {
             settings_open: false,
             about_open: false,
             assoc_confirm_unreg: false,
-            assoc_stats_cache: None,
             raw_press_pos: None,
             pan_last_pos: None,
             toolbar_active_until: 0.0,

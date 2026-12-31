@@ -52,7 +52,6 @@ fn render_cache_writer() -> &'static RenderCacheWriter {
                             rgba,
                             meta,
                             kind,
-                            layers: Vec::new(),
                             gif_frames: Vec::new(),
                         };
                         let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -153,10 +152,7 @@ fn enqueue_thumb_cache_store(
         .try_send((path.to_path_buf(), page, small, source_dimensions, st));
 }
 
-fn is_full_render_cacheable(path: &Path, layer: Option<usize>, pub_layers: Option<&[usize]>) -> bool {
-    if layer.is_some() || pub_layers.is_some_and(|indices| !indices.is_empty()) {
-        return false;
-    }
+fn is_full_render_cacheable(path: &Path) -> bool {
     let kind = decode::detect_kind(path);
     let pdf_like = matches!(kind, decode::FileKind::Pdf | decode::FileKind::AiPdf);
     if pdf_like {
@@ -174,31 +170,16 @@ pub enum JobKey {
     Full {
         path: PathBuf,
         page: usize,
-        layer: Option<usize>,
-        pub_layers: Option<Vec<usize>>,
     },
     Thumb {
         path: PathBuf,
         page: usize,
-    },
-    LayerThumb {
-        path: PathBuf,
-        layer: usize,
     },
 }
 
 impl JobKey {
     fn is_full(&self) -> bool {
         matches!(self, Self::Full { .. })
-    }
-
-    fn normalized(mut self) -> Self {
-        if let Self::Full { pub_layers, .. } = &mut self
-            && pub_layers.as_ref().is_some_and(|indices| indices.is_empty())
-        {
-            *pub_layers = None;
-        }
-        self
     }
 }
 
@@ -354,9 +335,9 @@ impl PoolState {
             .pending
             .keys()
             .filter(|k| match k {
-                JobKey::Full { path: p, .. }
-                | JobKey::Thumb { path: p, .. }
-                | JobKey::LayerThumb { path: p, .. } => crate::state::norm_key(p) == norm,
+                JobKey::Full { path: p, .. } | JobKey::Thumb { path: p, .. } => {
+                    crate::state::norm_key(p) == norm
+                }
             })
             .cloned()
             .collect();
@@ -451,21 +432,10 @@ impl DecodePool {
             .contains_key(key)
     }
 
-    pub fn has_pending_full(
-        &self,
-        path: &Path,
-        page: usize,
-        layer: Option<usize>,
-        pub_layers: Option<&[usize]>,
-    ) -> bool {
-        let pub_layers = pub_layers
-            .filter(|indices| !indices.is_empty())
-            .map(<[usize]>::to_vec);
+    pub fn has_pending_full(&self, path: &Path, page: usize) -> bool {
         let key = JobKey::Full {
             path: path.to_path_buf(),
             page,
-            layer,
-            pub_layers,
         };
         self.is_inflight(&key)
     }
@@ -483,7 +453,6 @@ impl DecodePool {
     }
 
     fn submit_inner(&mut self, key: JobKey, priority: u8, prefetch: bool) {
-        let key = key.normalized();
         let (lock, cvar) = &*self.queue;
         let mut state = lock
             .lock()
@@ -607,9 +576,7 @@ impl Drop for DecodePool {
 
 fn job_path(key: &JobKey) -> &Path {
     match key {
-        JobKey::Full { path, .. }
-        | JobKey::Thumb { path, .. }
-        | JobKey::LayerThumb { path, .. } => path.as_path(),
+        JobKey::Full { path, .. } | JobKey::Thumb { path, .. } => path.as_path(),
     }
 }
 
@@ -763,17 +730,24 @@ fn decode_loop(queue: &(Mutex<PoolState>, Condvar), tx: &mpsc::Sender<(u64, JobO
     }
 }
 
-pub(crate) fn decode_wic_thumb(path: &Path, page: usize) -> Result<DecodedImage, String> {
+pub(crate) fn decode_wic_thumb(
+    path: &Path,
+    page: usize,
+    is_wanted: &dyn Fn() -> bool,
+) -> Result<DecodedImage, String> {
+    if !is_wanted() {
+        return Err("已取消当前图片的解码".into());
+    }
     let kind = decode::detect_kind(path);
     let bs = if matches!(kind, decode::FileKind::Pdf | decode::FileKind::AiPdf) {
         crate::view_engine::pdf_page_pts(path)
             .map(|(w, h)| 2200.0f32 / w.max(h).max(1.0))
-            .unwrap_or(1.0)
+            .unwrap_or(96.0 / 72.0)
     } else {
         1.0
     };
     let make = |dec: &mut crate::region_decoder::RegionDecoder| -> Result<DecodedImage, String> {
-        let (mut img, _) = dec.decode_fit(decode::THUMB_EDGE)?;
+        let (mut img, _) = dec.decode_fit_cancellable(decode::THUMB_EDGE, &|| !is_wanted())?;
         if !dec.cmyk_handled_by_wic && let Some(icc) = &dec.icc_profile {
             crate::color_mgmt::rgb_profile_to_srgba(&mut img, icc);
         }
@@ -788,12 +762,11 @@ pub(crate) fn decode_wic_thumb(path: &Path, page: usize) -> Result<DecodedImage,
             rgba: Arc::new(img),
             meta,
             kind,
-            layers: Vec::new(),
             gif_frames: Vec::new(),
         })
     };
     let pw_holder = decode::get_pdf_password(path);
-    let mut dec = crate::region_decoder::RegionDecoder::open(path, page, None, bs, pw_holder.as_deref())?;
+    let mut dec = crate::region_decoder::RegionDecoder::open(path, page, bs, pw_holder.as_deref())?;
     make(&mut dec)
 }
 
@@ -839,7 +812,6 @@ fn run_job(
                     rgba: Arc::new(cached.image),
                     meta,
                     kind: crate::decode::detect_kind(path),
-                    layers: Vec::new(),
                     gif_frames: Vec::new(),
                 });
             }
@@ -873,21 +845,20 @@ fn run_job(
                                     ..Default::default()
                                 },
                                 kind: crate::decode::FileKind::Psd,
-                                layers: Vec::new(),
                                 gif_frames: Vec::new(),
                             }
                         })
-                        .or_else(|_| decode::decode_any_cancellable(path, *page, false, None, &is_wanted))
+                        .or_else(|_| decode::decode_any_cancellable(path, *page, false, &is_wanted))
                 } else {
-                    decode::decode_any_cancellable(path, *page, false, None, &is_wanted)
+                    decode::decode_any_cancellable(path, *page, false, &is_wanted)
                 }
             } else if kind == crate::decode::FileKind::Raster {
                 match crate::fast_preview::jpeg_thumbnail(path)
                     .or_else(|| crate::fast_preview::png_thumbnail(path))
                 {
                     Some(d) => Ok(d),
-                    None => decode_wic_thumb(path, *page).or_else(|_| {
-                        decode::decode_any_cancellable(path, *page, false, None, &is_wanted).map(
+                    None => decode_wic_thumb(path, *page, &is_wanted).or_else(|_| {
+                        decode::decode_any_cancellable(path, *page, false, &is_wanted).map(
                             |mut d| {
                                 apply_thumb_icc(path, &mut d);
                                 d
@@ -896,22 +867,17 @@ fn run_job(
                     }),
                 }
             } else if matches!(kind, crate::decode::FileKind::Pdf | crate::decode::FileKind::AiPdf | crate::decode::FileKind::Tiff) {
-                decode_wic_thumb(path, *page)
-                    .or_else(|_| decode::decode_any_cancellable(path, *page, false, None, &is_wanted))
+                decode_wic_thumb(path, *page, &is_wanted)
+                    .or_else(|_| decode::decode_any_cancellable(path, *page, false, &is_wanted))
             } else {
-                decode::decode_any_cancellable(path, *page, false, None, &is_wanted)
+                decode::decode_any_cancellable(path, *page, false, &is_wanted)
             };
             if let Ok(d) = &res {
                 enqueue_thumb_cache_store(path, *page, &d.rgba, (d.meta.width, d.meta.height), source_stamp);
             }
             res
         }
-        JobKey::Full {
-            path,
-            page,
-            layer,
-            pub_layers,
-        } => {
+        JobKey::Full { path, page } => {
             if !is_wanted() {
                 return Err("已取消当前图片的解码".into());
             }
@@ -930,8 +896,7 @@ fn run_job(
             );
             let is_webp_raster = kind == decode::FileKind::Raster
                 && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("webp"));
-            let cacheable = is_full_render_cacheable(path, *layer, pub_layers.as_deref())
-                && !is_webp_raster;
+            let cacheable = is_full_render_cacheable(path) && !is_webp_raster;
             if cacheable
                 && source_stamp.is_some()
                 && file_stamp(path) == source_stamp
@@ -944,11 +909,7 @@ fn run_job(
             if !is_wanted() {
                 return Err("已取消当前图片的解码".into());
             }
-            let res = if let Some(indices) = pub_layers.as_ref().filter(|indices| !indices.is_empty())
-                && layer.is_none()
-            {
-                decode::decode_psd_layers_composite_bounded(path, indices, Some(3200), &is_wanted)
-            } else if pdf_like && source_size >= 32 * 1024 * 1024 {
+            let res = if pdf_like && source_size >= 32 * 1024 * 1024 {
                 decode::decode_pdf_progressive(
                     path,
                     *page,
@@ -957,7 +918,7 @@ fn run_job(
                     &is_wanted,
                 )
             } else {
-                if !prefetch && layer.is_none() && is_wanted() {
+                if !prefetch && is_wanted() {
                     let preview = match kind {
                         crate::decode::FileKind::Psd => crate::psd_preview::embedded_preview(path),
                         crate::decode::FileKind::Raster => crate::fast_preview::jpeg_preview(path)
@@ -977,9 +938,8 @@ fn run_job(
                     crate::decode::FileKind::AiEps | crate::decode::FileKind::Eps => {
                         decode::render_ai_eps_cancellable(path, true, &|| !is_wanted())
                     }
-                    _ if layer.is_none()
-                        && matches!(kind, crate::decode::FileKind::Raster)
-                        && matches!(
+                    crate::decode::FileKind::Raster
+                        if matches!(
                             path.extension().and_then(|s| s.to_str()),
                             Some(ext) if ext.eq_ignore_ascii_case("png")
                         ) =>
@@ -987,12 +947,10 @@ fn run_job(
                         match decode_wic_png_full_cancellable(path, &is_wanted) {
                             Some(res) => res,
                             None if !is_wanted() => Err("已取消当前图片的解码".into()),
-                            None => {
-                                decode::decode_any_cancellable(path, *page, true, *layer, &is_wanted)
-                            }
+                            None => decode::decode_any_cancellable(path, *page, true, &is_wanted),
                         }
                     }
-                    _ => decode::decode_any_cancellable(path, *page, true, *layer, &is_wanted),
+                    _ => decode::decode_any_cancellable(path, *page, true, &is_wanted),
                 }
             };
             if res.is_ok() && !is_wanted() {
@@ -1011,45 +969,12 @@ fn run_job(
                 if !is_wanted() {
                     return Err("已取消当前图片的解码".into());
                 }
-                res = decode::decode_any_cancellable(path, *page, true, *layer, &is_wanted);
+                res = decode::decode_any_cancellable(path, *page, true, &is_wanted);
             }
-            if res.is_ok()
-                && cacheable
-                && pub_layers.as_ref().is_none_or(|indices| indices.is_empty())
-            {
+            if res.is_ok() && cacheable {
                 *fresh_full_render = true;
             }
             res
-        }
-        JobKey::LayerThumb { path, layer } => {
-            let cache_page = crate::thumb_cache::layer_cache_page(*layer);
-            if let Some(cached) = source_stamp.and_then(|st| {
-                crate::thumb_cache::load_with_dimensions_for_stamp(path, cache_page, decode::THUMB_EDGE, st)
-            }) {
-                return Ok(DecodedImage {
-                    rgba: Arc::new(cached.image),
-                    meta: crate::decode::FileMeta {
-                        width: cached.source_width,
-                        height: cached.source_height,
-                        page_count: 1,
-                        ..Default::default()
-                    },
-                    kind: crate::decode::FileKind::Psd,
-                    layers: Vec::new(),
-                    gif_frames: Vec::new(),
-                });
-            }
-            let rgba = decode::decode_psd_layer_thumb_cancellable(path, *layer, &is_wanted)?;
-            let dimensions = (rgba.width(), rgba.height());
-            let rgba = Arc::new(rgba);
-            enqueue_thumb_cache_store(path, cache_page, &rgba, dimensions, source_stamp);
-            Ok(DecodedImage {
-                rgba,
-                meta: crate::decode::FileMeta::default(),
-                kind: crate::decode::FileKind::Psd,
-                layers: Vec::new(),
-                gif_frames: Vec::new(),
-            })
         }
     }
 }
@@ -1063,7 +988,6 @@ mod tests {
             key: JobKey::Full {
                 path: PathBuf::from(path),
                 page: 0,
-                layer: None, pub_layers: None,
             },
             priority: 0,
             stamp,
@@ -1180,16 +1104,16 @@ mod tests {
         let mut state = PoolState::default();
         let stale = thumb_job("stale.png", 1, 1);
         let current = thumb_job("current.png", 1, 2);
-        let layer_thumb = Job {
-            key: JobKey::LayerThumb {
-                path: PathBuf::from("a.psd"),
-                layer: 0,
+        let stale_page2 = Job {
+            key: JobKey::Thumb {
+                path: PathBuf::from("current.png"),
+                page: 1,
             },
             priority: 2,
             stamp: 3,
             prefetch: false,
         };
-        for job in [&stale, &current, &layer_thumb] {
+        for job in [&stale, &current, &stale_page2] {
             state.pending.insert(job.key.clone(), job.stamp);
             state.jobs.push_back(Job {
                 key: job.key.clone(),
@@ -1202,12 +1126,12 @@ mod tests {
         state.pending.insert(running_thumb.key.clone(), running_thumb.stamp);
         state.bg_running = 1;
 
-        state.prune_queued_thumbs(|path, _| path == Path::new("current.png"));
+        state.prune_queued_thumbs(|path, page| path == Path::new("current.png") && page == 0);
 
-        assert_eq!(state.jobs.len(), 2);
+        assert_eq!(state.jobs.len(), 1);
         assert!(!state.pending.contains_key(&stale.key));
         assert!(state.pending.contains_key(&current.key));
-        assert!(state.pending.contains_key(&layer_thumb.key));
+        assert!(!state.pending.contains_key(&stale_page2.key));
         assert!(state.is_wanted(&running_thumb.key, 4));
         assert!(state.finish_job(&running_thumb));
         assert_eq!(state.bg_running, 0);
@@ -1288,24 +1212,5 @@ mod tests {
         assert!(state.is_wanted(&new.key, new.stamp));
         assert!(state.finish_job(&new));
         assert_eq!(state.full_running, 0);
-    }
-
-    #[test]
-    fn empty_pub_layers_normalizes_to_none_for_dedup() {
-        let job = Job {
-            key: JobKey::Full {
-                path: PathBuf::from("p.psd"),
-                page: 0,
-                layer: None,
-                pub_layers: Some(Vec::new()),
-            },
-            priority: 0,
-            stamp: 1,
-            prefetch: false,
-        };
-        assert_eq!(
-            job.key.normalized(),
-            full_job("p.psd", 1).key
-        );
     }
 }

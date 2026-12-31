@@ -44,12 +44,6 @@ fn cache_file_for_stamp(
     Some(cache_dir()?.join(format!("{hash:016x}.kkt")))
 }
 
-/// Reserve the high end of the page namespace for PSD layer thumbnails.
-/// Normal document pages remain small zero-based indices.
-pub fn layer_cache_page(layer: usize) -> usize {
-    usize::MAX.saturating_sub(layer)
-}
-
 fn fnv1a64(data: &[u8]) -> u64 {
     let mut h = 0xcbf29ce484222325u64;
     for &b in data {

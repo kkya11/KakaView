@@ -14,7 +14,7 @@ fn presented_dims(st: &ViewerState, path: &Path) -> Option<(u32, u32)> {
     if let Some(k) = st.current_image_key() {
         let is_eng = st.kind.is_some_and(|knd| st.is_engine_managed_key(&k, knd));
         if is_eng {
-            if !(st.engine.is_key_active(&k.path, k.page, k.layer) && st.engine.is_ready()) {
+            if !(st.engine.is_key_active(&k.path, k.page) && st.engine.is_ready()) {
                 return None;
             }
             if st.engine.logical_size() != Some((v.meta.width, v.meta.height)) {
@@ -27,7 +27,7 @@ fn presented_dims(st: &ViewerState, path: &Path) -> Option<(u32, u32)> {
 
 /// 读取 PNG 引擎实际使用的像素仓库中的像素颜色，证明主画面像素来自新文件。
 fn png_store_rgb(path: &Path) -> Option<[u8; 3]> {
-    let store = crate::pixel_store::lookup(path, 0, None)?;
+    let store = crate::pixel_store::lookup(path, 0)?;
     if !store.is_complete() || store.is_failed() {
         return None;
     }
@@ -208,7 +208,7 @@ fn dir_scan_refresh_unchanged_item_keeps_cache_and_zoom_while_changed_noncurrent
     let mut st = ViewerState::new(test_config());
     st.set_files(paths.clone(), 0);
     assert!(pump_until(&mut st, &ctx, Duration::from_secs(20), |st| {
-        st.engine.is_key_active(&a, 0, None) && st.engine.is_ready() && presented_dims(st, &a) == Some((40, 30))
+        st.engine.is_key_active(&a, 0) && st.engine.is_ready() && presented_dims(st, &a) == Some((40, 30))
     }));
     // 设非适应窗口的缩放状态并预填 B 的缩略图纹理
     st.fit_mode = false;
@@ -232,7 +232,7 @@ fn dir_scan_refresh_unchanged_item_keeps_cache_and_zoom_while_changed_noncurrent
 
     // A 的引擎 active/ready、画面、缩放和已有缩略图纹理全部保留，未发生全局 engine.clear()
     assert_eq!(st.current_path(), Some(a.as_path()));
-    assert!(st.engine.is_key_active(&a, 0, None) && st.engine.is_ready());
+    assert!(st.engine.is_key_active(&a, 0) && st.engine.is_ready());
     assert_eq!(st.engine.logical_size(), Some((40, 30)));
     assert_eq!(st.view.as_ref().map(|v| v.texture.id()), view_tex_before, "非当前 B 变更不得重置当前 A 主画面纹理");
     assert_eq!(st.zoom, 1.75, "未变当前图 A 缩放保留");
@@ -483,7 +483,7 @@ fn dir_scan_stamp_none_acceptance_requires_matching_unknown_baseline_and_disk_st
     st.loading = true;
     st.file_snapshots.insert(nk.clone(), None);
     st.pool.deliver_finished_for_test(
-        JobKey::Full { path: a1.clone(), page: 0, layer: None, pub_layers: None },
+        JobKey::Full { path: a1.clone(), page: 0 },
         None,
         Err("模拟不可读文件打开失败".into()),
     );
@@ -528,14 +528,12 @@ fn dir_scan_stale_same_path_result_delivered_after_newer_is_ignored() {
         rgba: std::sync::Arc::new(old_rgba.clone()),
         meta: old_meta.clone(),
         kind: FileKind::Raster,
-        layers: Vec::new(),
         gif_frames: Vec::new(),
     };
     let thumb_old = crate::decode::DecodedImage {
         rgba: std::sync::Arc::new(old_rgba.clone()),
         meta: old_meta,
         kind: FileKind::Raster,
-        layers: Vec::new(),
         gif_frames: Vec::new(),
     };
     old_rgba.fill(0);
@@ -546,8 +544,6 @@ fn dir_scan_stale_same_path_result_delivered_after_newer_is_ignored() {
         JobKey::Full {
             path: a1.clone(),
             page: 0,
-            layer: None,
-            pub_layers: None,
         },
         Some(old_stamp),
         Ok(full_old),
@@ -588,8 +584,7 @@ fn dir_scan_stale_same_path_result_delivered_after_newer_is_ignored() {
             rgba: std::sync::Arc::new(image::RgbaImage::from_pixel(57, 41, image::Rgba([10, 230, 120, 255]))),
             meta: new_meta,
             kind: FileKind::Raster,
-            layers: Vec::new(),
-            gif_frames: Vec::new(),
+                gif_frames: Vec::new(),
         }),
     );
     st.drain_results(&ctx);

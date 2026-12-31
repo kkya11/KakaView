@@ -14,7 +14,7 @@ use crate::color_mgmt;
 use crate::decode::FileKind;
 use crate::paged_image::PagedRgba;
 
-pub type StoreKey = (PathBuf, usize, Option<usize>);
+pub type StoreKey = (PathBuf, usize);
 type FileStamp = crate::worker::FileStamp;
 
 const MAX_STORE_BYTES: u64 = 2_000_000_000;
@@ -87,8 +87,8 @@ pub fn is_cmyk_raster(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-pub fn supports_pixel_store(kind: FileKind, path: &Path, layer: Option<usize>) -> bool {
-    if kind != FileKind::Raster || layer.is_some() {
+pub fn supports_pixel_store(kind: FileKind, path: &Path) -> bool {
+    if kind != FileKind::Raster {
         return false;
     }
     let ext_ok = path
@@ -194,23 +194,22 @@ pub enum StoreReadResult {
 pub fn get_or_start(
     path: &Path,
     page: usize,
-    layer: Option<usize>,
     kind: FileKind,
     lw: u32,
     lh: u32,
     on_wake: Arc<dyn Fn() + Send + Sync>,
 ) -> Option<Arc<PixelStore>> {
-    if lw == 0 || lh == 0 || !supports_pixel_store(kind, path, layer) {
+    if lw == 0 || lh == 0 || !supports_pixel_store(kind, path) {
         return None;
     }
     let store_bytes = u64::from(lw) * u64::from(lh) * 4;
     if store_bytes > MAX_STORE_BYTES {
         return None;
     }
-    let key: StoreKey = (path.to_path_buf(), page, layer);
+    let key: StoreKey = (path.to_path_buf(), page);
     let stamp = file_stamp(path);
 
-    if let Some(existing) = lookup(path, page, layer) {
+    if let Some(existing) = lookup(path, page) {
         let same_stamp = with_registry(|registry| {
             let reg = registry.lock().ok()?;
             Some(
@@ -307,8 +306,8 @@ pub fn get_or_start(
     Some(new_store)
 }
 
-pub fn lookup(path: &Path, page: usize, layer: Option<usize>) -> Option<Arc<PixelStore>> {
-    let key: StoreKey = (path.to_path_buf(), page, layer);
+pub fn lookup(path: &Path, page: usize) -> Option<Arc<PixelStore>> {
+    let key: StoreKey = (path.to_path_buf(), page);
     with_registry(|registry| {
         let reg = registry.lock().ok()?;
         let entry = reg.get(&key)?;
@@ -335,7 +334,7 @@ pub fn release_path(path: &Path) {
     let mut victims = Vec::new();
     with_registry(|registry| {
         if let Ok(mut reg) = registry.lock() {
-            let keys: Vec<StoreKey> = reg.keys().filter(|(p, _, _)| p == path).cloned().collect();
+            let keys: Vec<StoreKey> = reg.keys().filter(|(p, _)| p == path).cloned().collect();
             for k in keys {
                 if let Some(e) = reg.remove(&k) {
                     e.store.request_cancel();

@@ -427,8 +427,7 @@ fn dir_scan_refresh_changed_files_and_psd_cache_release_do_zero_ui_disk_io() {
         0,
     );
     assert_eq!(st.all_files.len(), 3);
-    // 把 a.psd 的缓存键直接放入 psd 缓存无关：这里验证变更路径 release 链不做 canonicalize；
-    // 使用 verbatim 前缀路径写入 psd_layer_cache 无法构造 PsdFile 时，用 release_path 本身验证不增加磁盘计数。
+    // 验证变更路径 release 链不做 canonicalize 等磁盘访问。
     st.take_ui_disk_io_for_test();
 
     // 外部修改 a 与 b（c 保持不变），随后后台枚举属性，主线程应用刷新
