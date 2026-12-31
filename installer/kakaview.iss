@@ -2,7 +2,7 @@
 ; Build via scripts/package-installer.ps1 (produces dist/KakaView-Setup-<version>.exe)
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.3"
+  #define MyAppVersion "1.0.4"
 #endif
 #ifndef StageDir
   #define StageDir "..\dist\KakaView"
@@ -79,7 +79,8 @@ Source: "{#StageDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
 [UninstallDelete]
 ; 清理覆盖安装时改名留下的旧组件与目录（静默卸载也会执行，不依赖 usPostUninstall 的 DelTree）
-Type: files; Name: "{app}\assets\*.old"
+Type: files; Name: "{app}\assets\*.old*"
+Type: files; Name: "{app}\assets\gs\bin\*.old*"
 Type: filesandordirs; Name: "{app}\assets"
 Type: filesandordirs; Name: "{app}\licenses"
 
@@ -216,8 +217,19 @@ end;
 procedure KillRunningKakaView();
 var
   ResultCode: Integer;
+  PsCmd, AppDir, EscDir: String;
 begin
-  Exec(ExpandConstant('{cmd}'), '/C taskkill /F /IM kakaview.exe /T >nul 2>nul', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  { 只结束安装目录下的 kakaview.exe，避免误杀其它目录里独立运行或开发调试中的同名进程。
+    若目录含单引号，在 PowerShell 字符串里双写单引号转义。 }
+  AppDir := RemoveBackslashUnlessRoot(ExpandConstant('{app}')) + '\';
+  EscDir := AppDir;
+  StringChangeEx(EscDir, '''', '''''', True);
+  AppDir := EscDir;
+  PsCmd := '$p = ''' + AppDir + '''; ' +
+    'Get-CimInstance Win32_Process -Filter "Name=''kakaview.exe''" -ErrorAction SilentlyContinue | ' +
+    'Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($p, [System.StringComparison]::OrdinalIgnoreCase) } | ' +
+    'ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }';
+  Exec('powershell.exe', '-NoProfile -WindowStyle Hidden -Command "' + PsCmd + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Sleep(400);
 end;
 
@@ -316,32 +328,105 @@ begin
   end;
 end;
 
+type
+  TMovedDll = record
+    Target: String;
+    Aside: String;
+  end;
+var
+  MovedAsideDlls: TArrayOfString;
+  MovedAsides: TArrayOfString;
+
+procedure RecordMovedDll(const Target, Aside: String);
+var
+  N: Integer;
+begin
+  N := GetArrayLength(MovedAsideDlls);
+  SetArrayLength(MovedAsideDlls, N + 1);
+  SetArrayLength(MovedAsides, N + 1);
+  MovedAsideDlls[N] := Target;
+  MovedAsides[N] := Aside;
+end;
+
+procedure MoveAsideOneLockedDll(const Target: String);
+var
+  Aside: String;
+  Suffix: Integer;
+begin
+  if not FileExists(Target) then
+    Exit;
+  { 若旧的 .old 仍被别的进程锁着删不掉，依次尝试 .old1 / .old2 ... }
+  Aside := Target + '.old';
+  DeleteFile(Aside);
+  Suffix := 1;
+  while FileExists(Aside) and (Suffix <= 20) do
+  begin
+    Aside := Target + '.old' + IntToStr(Suffix);
+    Suffix := Suffix + 1;
+  end;
+  if FileExists(Aside) then
+    Exit;
+  if RenameFile(Target, Aside) then
+    RecordMovedDll(Target, Aside);
+end;
+
+procedure MoveAsideLockedDlls();
+begin
+  { 资源管理器的缩略图宿主进程（dllhost）可能仍加载着 pdfium.dll / kakaview_thumb.dll。
+    Windows 允许重命名已加载的 DLL 但不允许覆盖写入：先改名为 .old 让位，保证新文件写入成功。
+    必须在 PrepareToInstall（Inno 检查文件占用之前）执行，否则 Inno 会先因 DLL 被占用弹出
+    「无法自动关闭程序」提示。 }
+  MoveAsideOneLockedDll(ExpandConstant('{app}\assets\pdfium.dll'));
+  MoveAsideOneLockedDll(ExpandConstant('{app}\assets\kakaview_thumb.dll'));
+end;
+
+procedure ClearMovedDlls();
+begin
+  SetArrayLength(MovedAsideDlls, 0);
+  SetArrayLength(MovedAsides, 0);
+end;
+
+procedure RestoreMovedAsideDlls();
+var
+  I: Integer;
+  Target, Aside: String;
+begin
+  for I := 0 to GetArrayLength(MovedAsideDlls) - 1 do
+  begin
+    Target := MovedAsideDlls[I];
+    Aside := MovedAsides[I];
+    if not FileExists(Aside) then
+      Continue;
+    if FileExists(Target) then
+      { 新 DLL 已写入（例如安装中途失败退出）：直接丢弃备份 }
+      DeleteFile(Aside)
+    else
+      { 尚未写入新文件（用户取消或提前退出）：恢复原 DLL，避免缩略图失效 }
+      RenameFile(Aside, Target);
+  end;
+  ClearMovedDlls();
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := '';
   KillRunningKakaView();
+  MoveAsideLockedDlls();
 end;
 
-procedure MoveAsideLockedDlls();
-var
-  Target, Aside: String;
+procedure DeinitializeSetup();
 begin
-  { 资源管理器的缩略图宿主进程（dllhost）可能仍加载着 pdfium.dll / kakaview_thumb.dll。
-    Windows 允许重命名已加载的 DLL 但不允许覆盖写入：先改名为 .old 让位，保证新文件写入成功。 }
-  Target := ExpandConstant('{app}\assets\pdfium.dll');
-  if FileExists(Target) then
-  begin
-    Aside := Target + '.old';
-    DeleteFile(Aside);
-    RenameFile(Target, Aside);
-  end;
-  Target := ExpandConstant('{app}\assets\kakaview_thumb.dll');
-  if FileExists(Target) then
-  begin
-    Aside := Target + '.old';
-    DeleteFile(Aside);
-    RenameFile(Target, Aside);
-  end;
+  { 若安装未进入文件写入阶段就被取消，MovedAsideDlls 仍非空，把改名的 DLL 还原 }
+  RestoreMovedAsideDlls();
+end;
+
+function ThumbnailPointsToAppDir(): Boolean;
+var
+  Inproc, Expected: String;
+begin
+  Expected := ExpandConstant('{app}\assets\kakaview_thumb.dll');
+  Result := RegQueryStringValue(HKLM, 'Software\Classes\CLSID\' + ThumbClsid + '\InprocServer32', '', Inproc)
+    and (CompareText(Inproc, Expected) = 0);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
@@ -349,22 +434,20 @@ var
   ResultCode: Integer;
   ExePath: String;
 begin
-  if CurStep = ssInstall then
-  begin
-    MoveAsideLockedDlls();
-  end
-  else if CurStep = ssPostInstall then
+  if CurStep = ssPostInstall then
   begin
     ExePath := ExpandConstant('{app}\kakaview.exe');
     if WizardIsTaskSelected('assoc') then
     begin
       Exec(ExePath, '--register-default --no-thumb', ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode);
     end;
-    if WizardIsTaskSelected('thumbnail') then
+    if WizardIsTaskSelected('thumbnail') and not ThumbnailPointsToAppDir() then
     begin
+      { 覆盖更新且缩略图已指向当前安装目录时跳过注册，避免每次更新都弹一次 UAC 管理员授权框。
+        只有尚未启用缩略图，或注册路径还指向别处（例如换了安装目录）时才请求管理员授权。 }
       if IsAdmin then
         Exec(ExePath, '--register-thumb', '', SW_HIDE, ewWaitUntilTerminated, ResultCode)
-      else if not WizardSilent then
+      else
         ShellExec('runas', ExePath, '--register-thumb', '', SW_HIDE, ewWaitUntilTerminated, ThumbResultCode);
     end;
     { Remove leftover portable bat helpers from older installs so users don't accidentally run portable uninstaller.
@@ -389,6 +472,12 @@ function InitializeUninstall(): Boolean;
 begin
   Result := True;
   KillRunningKakaView();
+  MoveAsideLockedDlls();
+end;
+
+procedure DeinitializeUninstall();
+begin
+  RestoreMovedAsideDlls();
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

@@ -412,49 +412,196 @@ mod installer_name_tests {
     }
 }
 
-/// 启动已下载的安装程序（Inno 安装包，静默覆盖安装），并由独立 cmd 子进程在安装结束后重新打开 KakaView
-/// （当前进程随后会关闭，不能把等待与重开放在本进程线程里）。脚本执行完自删除。
+const INSTALLER_ARGS: &str =
+    "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS /NORESTARTAPPLICATIONS";
+
+const INNO_UNINSTALL_KEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{7F3B1C2D-9A4E-4B8D-8E6A-2C5D9F1A3B4C}_is1";
+
+#[cfg(windows)]
+fn inno_install_dir() -> Option<PathBuf> {
+    use winreg::RegKey;
+    use winreg::enums::HKEY_CURRENT_USER;
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let key = hkcu.open_subkey(INNO_UNINSTALL_KEY).ok()?;
+    if let Ok(dir) = key.get_value::<String, _>("Inno Setup: App Path") {
+        if !dir.trim().is_empty() {
+            return Some(PathBuf::from(dir));
+        }
+    }
+    let loc: String = key.get_value("InstallLocation").ok()?;
+    let loc = loc.trim();
+    if loc.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(loc))
+    }
+}
+
+#[cfg(not(windows))]
+fn inno_install_dir() -> Option<PathBuf> {
+    None
+}
+
+/// 决定覆盖安装的目标目录（传给 Inno `/DIR=`）：
+/// - 当前目录就是 Inno 安装目录（有 `unins*.exe`）：传当前目录，保证精准覆盖当前正在运行的版本。
+/// - 当前是纯便携解压目录（有 `assets`、无 `unins*.exe`、无开发目录标记）且系统未在别处装 Inno 版：
+///   原地更新到便携目录，避免另装一份导致机器上同时存在新旧两个 KakaView。
+/// - 系统已在别处装过 Inno 版（与当前目录不同）：返回 None，让 Inno 沿用其原安装目录（`UsePreviousAppDir`），
+///   不改动该 AppId 已记录的安装位置。
+fn install_dir_for_current_exe(current_exe: &Path) -> Option<PathBuf> {
+    let dir = current_exe.parent()?.to_path_buf();
+    let has_inno_uninstaller = fs::read_dir(&dir).ok().is_some_and(|it| {
+        it.flatten().any(|e| {
+            let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+            name.starts_with("unins") && name.ends_with(".exe")
+        })
+    });
+    if has_inno_uninstaller {
+        return Some(dir);
+    }
+    if !dir.join("assets").is_dir() {
+        return None;
+    }
+    if dir.join("Cargo.toml").exists()
+        || dir.join(".git").exists()
+        || dir.parent().is_some_and(|p| p.file_name().is_some_and(|n| n == "target"))
+    {
+        return None;
+    }
+    if inno_install_dir().is_some() {
+        return None;
+    }
+    Some(dir)
+}
+
+/// 把更新脚本交给独立的 PowerShell 进程执行：脚本以 UTF-16LE Base64（-EncodedCommand）传递，
+/// 安装包路径、重开路径、原地安装目录与当前进程 PID 全部通过环境变量传入，任何位置都不出现非 ASCII 字面量，
+/// 因此中文/空格/单引号路径都不会被 cmd 或脚本编码破坏。
 pub fn launch_installer(installer: &Path) -> Result<(), String> {
+    let current_exe = std::env::current_exe().ok();
+    launch_installer_with(installer, current_exe.as_deref(), current_exe.as_deref().and_then(install_dir_for_current_exe).as_deref())
+}
+
+fn launch_installer_with(
+    installer: &Path,
+    relaunch: Option<&Path>,
+    install_dir: Option<&Path>,
+) -> Result<(), String> {
     if !installer.is_file() {
         return Err("安装程序不存在，请重新下载".into());
     }
+    let relaunch = relaunch.filter(|p| p.is_file());
+    let install_dir = install_dir.filter(|p| p.is_dir());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
 
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let relaunch = std::env::current_exe().ok().filter(|p| p.is_file());
-        let mut script = if let Some(exe) = &relaunch {
-            format!(
-                "@echo off\r\nstart \"\" /wait \"{}\" /VERYSILENT /NORESTART /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS\r\nif %errorlevel%==0 start \"\" \"{}\"\r\n",
-                installer.display(),
-                exe.display()
-            )
-        } else {
-            format!(
-                "@echo off\r\nstart \"\" /wait \"{}\" /VERYSILENT /NORESTART /CLOSEAPPLICATIONS\r\n",
-                installer.display()
-            )
-        };
-        script.push_str("del \"%~f0\" >nul 2>&1\r\n");
-        let bat = std::env::temp_dir().join(format!("kv-update-{}.cmd", std::process::id()));
-        fs::write(&bat, script.as_bytes()).map_err(|e| format!("无法写入更新脚本：{e}"))?;
-        std::process::Command::new("cmd.exe")
-            .arg("/d")
-            .arg("/c")
-            .arg(&bat)
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map_err(|e| {
-                let _ = fs::remove_file(&bat);
-                format!("无法启动更新安装器：{e}")
-            })?;
+        let script = build_installer_script(relaunch.is_some());
+        let utf16: Vec<u8> = script
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        let encoded = base64_encode(&utf16);
+
+        let mut cmd = std::process::Command::new("powershell.exe");
+        cmd.args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-EncodedCommand",
+            &encoded,
+        ])
+        .env("KV_UPDATER_INSTALLER", installer)
+        .env("KV_UPDATER_PID", std::process::id().to_string())
+        .creation_flags(CREATE_NO_WINDOW);
+        if let Some(exe) = relaunch {
+            cmd.env("KV_UPDATER_RELAUNCH", exe);
+        }
+        if let Some(dir) = install_dir {
+            cmd.env("KV_UPDATER_DIR", dir);
+        }
+        cmd.spawn().map_err(|e| {
+            format!("无法启动更新安装器：{e}。请稍后重试，或手动双击安装包完成更新。")
+        })?;
         Ok(())
     }
     #[cfg(not(windows))]
     {
+        let _ = (relaunch, install_dir);
         Err("仅支持 Windows".into())
     }
+}
+
+fn build_installer_script(relaunch: bool) -> String {
+    let flags = INSTALLER_ARGS
+        .split_whitespace()
+        .map(|flag| format!("'{flag}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut s = format!(
+        "$ErrorActionPreference = 'Continue'\n\
+         $installer = $env:KV_UPDATER_INSTALLER\n\
+         $pidToWait = 0\n\
+         [void][int]::TryParse($env:KV_UPDATER_PID, [ref]$pidToWait)\n\
+         if ($pidToWait -gt 0) {{\n\
+         \x20   try {{ Wait-Process -Id $pidToWait -Timeout 30 -ErrorAction SilentlyContinue }} catch {{}}\n\
+         }}\n\
+         $targetDir = $env:KV_UPDATER_DIR\n\
+         if (-not $targetDir) {{ $targetDir = $env:KV_UPDATER_RELAUNCH }}\n\
+         if ($targetDir) {{\n\
+         \x20   $dirPrefix = [System.IO.Path]::GetFullPath($targetDir).TrimEnd('\\') + '\\'\n\
+         \x20   Get-CimInstance Win32_Process -Filter \"Name='kakaview.exe'\" -ErrorAction SilentlyContinue |\n\
+         \x20       Where-Object {{ $_.ExecutablePath -and $_.ExecutablePath.StartsWith($dirPrefix, [System.StringComparison]::OrdinalIgnoreCase) }} |\n\
+         \x20       ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}\n\
+         }}\n\
+         $argsList = @({flags})\n\
+         if ($env:KV_UPDATER_DIR) {{ $argsList += \"/DIR=`\"$($env:KV_UPDATER_DIR)`\"\" }}\n\
+         $code = 1\n\
+         try {{\n\
+         \x20   $p = Start-Process -FilePath $installer -ArgumentList $argsList -PassThru -Wait -ErrorAction Stop\n\
+         \x20   if ($p -and $null -ne $p.ExitCode) {{ $code = [int]$p.ExitCode }}\n\
+         }} catch {{}}\n",
+    );
+    if relaunch {
+        s.push_str(
+            "if ($code -eq 0) {\n\
+             \x20   Start-Sleep -Milliseconds 300\n\
+             \x20   $relaunch = $env:KV_UPDATER_RELAUNCH\n\
+             \x20   if ($relaunch -and (Test-Path -LiteralPath $relaunch)) {\n\
+             \x20       try { Start-Process -FilePath $relaunch -WorkingDirectory (Split-Path -Parent $relaunch) -ErrorAction SilentlyContinue } catch {}\n\
+             \x20   }\n\
+             }\n",
+        );
+    }
+    s
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }
 
 // ───────────────────────────── SHA-256（BCrypt） ─────────────────────────────
@@ -792,6 +939,69 @@ mod tests {
             installer_file_name("https://x/y/KakaView-Setup-1.2.0.exe?dl=1", "1.2.0"),
             "KakaView-Setup-1.2.0.exe"
         );
+    }
+
+    #[test]
+    fn installer_script_is_ascii_and_uses_env_paths() {
+        for relaunch in [false, true] {
+            let script = build_installer_script(relaunch);
+            assert!(script.is_ascii(), "script must be pure ASCII: {script}");
+            assert!(script.contains("$env:KV_UPDATER_INSTALLER"));
+            assert!(script.contains("Wait-Process -Id $pidToWait"));
+            assert!(script.contains("/SUPPRESSMSGBOXES"));
+            assert!(script.contains("/FORCECLOSEAPPLICATIONS"));
+            assert!(script.contains("/NORESTARTAPPLICATIONS"));
+            assert!(script.contains("KV_UPDATER_DIR"));
+            assert_eq!(script.contains("Start-Process -FilePath $relaunch"), relaunch);
+            let utf16: Vec<u8> = script.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+            let b64 = base64_encode(&utf16);
+            assert!(!b64.is_empty() && b64.len() % 4 == 0);
+        }
+    }
+
+    #[test]
+    fn install_dir_detection_respects_uninstaller_and_dev_dirs() {
+        let root = std::env::temp_dir().join(format!("kv-portable-check-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let inno_dir = root.join("已安装版");
+        fs::create_dir_all(inno_dir.join("assets")).unwrap();
+        fs::write(inno_dir.join("kakaview.exe"), b"exe").unwrap();
+        fs::write(inno_dir.join("unins000.exe"), b"unins").unwrap();
+        assert_eq!(install_dir_for_current_exe(&inno_dir.join("kakaview.exe")), Some(inno_dir.clone()));
+
+        let no_assets = root.join("no-assets");
+        fs::create_dir_all(&no_assets).unwrap();
+        assert_eq!(install_dir_for_current_exe(&no_assets.join("kakaview.exe")), None);
+
+        let portable = root.join("便携包目录");
+        fs::create_dir_all(portable.join("assets")).unwrap();
+        let portable_exe = portable.join("kakaview.exe");
+        if inno_install_dir().is_none() {
+            assert_eq!(install_dir_for_current_exe(&portable_exe), Some(portable.clone()));
+        } else {
+            assert_eq!(install_dir_for_current_exe(&portable_exe), None);
+        }
+
+        fs::write(portable.join("Cargo.toml"), b"[package]").unwrap();
+        assert_eq!(install_dir_for_current_exe(&portable_exe), None);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn base64_matches_rfc4648_vectors() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn launch_installer_rejects_missing_file_without_spawning() {
+        let missing = std::env::temp_dir().join("kv-updater-does-not-exist-12345.exe");
+        assert!(launch_installer(&missing).is_err());
+        assert!(launch_installer_with(&missing, None, None).is_err());
     }
 
     #[test]

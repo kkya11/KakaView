@@ -1218,7 +1218,7 @@ impl KakaViewApp {
                                         });
                                         ui.add_space(theme::space::XS);
                                         ui.label(
-                                            egui::RichText::new("安装程序会静默覆盖当前版本并保留个人设置，安装完成后会自动重新打开 KakaView。")
+                                            egui::RichText::new("安装程序会覆盖当前版本并保留个人设置，安装完成后会自动重新打开 KakaView（少数情况下可能请求管理员权限）。")
                                                 .font(theme::font_caption())
                                                 .color(pal.muted),
                                         );
