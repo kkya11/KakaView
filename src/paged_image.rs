@@ -1,7 +1,6 @@
 //! Pagefile-backed shared-memory pixel backing store with streaming fill.
 //! Anonymous pagefile-backed pixel store with a single permanent mapping (no temp disk files, no view unmapping).
 
-use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -9,11 +8,11 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use image::ImageReader;
-use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, GUID_WICPixelFormat32bppCMYK,
     GUID_WICPixelFormat32bppRGBA, IWICBitmapSource, IWICImagingFactory, WICBitmapDitherTypeNone,
-    WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand, WICRect,
+    WICBitmapPaletteTypeCustom, WICRect,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
@@ -66,8 +65,6 @@ impl Inner {
         }
         self.decoded_rows.fetch_max(u64::from(y0) + u64::from(rows), Ordering::Release);
     }
-
-    fn trim_working_set(&self) {}
 }
 
 impl Drop for Inner {
@@ -218,15 +215,6 @@ impl PagedRgba {
         }
         res
     }
-
-    pub fn trim_working_set(&self) {
-        self.inner.trim_working_set();
-    }
-
-    pub fn trim_virtual_unlock(&self) {}
-
-    /// Comparison helper: process-wide EmptyWorkingSet (also evicts UI/font caches).
-    pub fn trim_process_working_set_all(&self) {}
 
     pub fn request_cancel(&self) {
         self.inner.cancelled.store(true, Ordering::Release);
@@ -385,15 +373,8 @@ fn fill_wic_bands(
         let factory: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
                 .map_err(|e| format!("WIC CoCreateInstance failed: {e}"))?;
-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-        let decoder = factory
-            .CreateDecoderFromFilename(
-                PCWSTR(wide.as_ptr()),
-                None,
-                GENERIC_READ,
-                WICDecodeMetadataCacheOnDemand,
-            )
-            .map_err(|e| format!("WIC CreateDecoderFromFilename failed: {e}"))?;
+        let decoder = crate::fast_preview::open_wic_decoder_shared(&factory, path)
+            .map_err(|e| format!("WIC CreateDecoderFromStream failed: {e}"))?;
         let frame = decoder
             .GetFrame(0)
             .map_err(|e| format!("WIC GetFrame failed: {e}"))?;
@@ -481,16 +462,8 @@ fn fill_png_wic(
         let factory: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
                 .map_err(|e| format!("WIC CoCreateInstance failed: {e}"))?;
-        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-        wide.push(0);
-        let decoder = factory
-            .CreateDecoderFromFilename(
-                PCWSTR(wide.as_ptr()),
-                None,
-                GENERIC_READ,
-                WICDecodeMetadataCacheOnDemand,
-            )
-            .map_err(|e| format!("WIC CreateDecoderFromFilename failed: {e}"))?;
+        let decoder = crate::fast_preview::open_wic_decoder_shared(&factory, path)
+            .map_err(|e| format!("WIC CreateDecoderFromStream failed: {e}"))?;
         let frame = decoder
             .GetFrame(0)
             .map_err(|e| format!("WIC GetFrame failed: {e}"))?;
@@ -777,76 +750,28 @@ mod tests {
     }
 
     #[test]
-    fn trim_preserves_bytes_and_rows() {
+    fn cancel_preserves_decoded_rows_for_active_readers() {
         let mut p = PagedRgba::allocate(1024, 768).unwrap();
-        let cf = make_card_file("png"); fill_sync(&mut p, &cf, 1); let _ = std::fs::remove_file(&cf);
+        let cf = make_card_file("png");
+        fill_sync(&mut p, &cf, 1);
+        let _ = std::fs::remove_file(&cf);
         let mut before = vec![0u8; 1024 * 768 * 4];
         assert!(p.copy_region(0, 0, 1024, 768, &mut before));
-        p.trim_working_set();
-        p.trim_working_set(); // idempotent
+        p.request_cancel();
         assert_eq!(p.decoded_rows(), 768);
         let mut after = vec![0u8; 1024 * 768 * 4];
         assert!(p.copy_region(0, 0, 1024, 768, &mut after));
-        assert!(before == after);
+        assert_eq!(before, after);
     }
 }
 
 #[cfg(test)]
-mod mem_reset_probe {
-    use windows::Win32::System::Memory::{VirtualAlloc, MEM_RESET, PAGE_READWRITE};
-
-    fn working_set_bytes() -> usize {
-        unsafe {
-            let mut pmc = windows::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS {
-                cb: std::mem::size_of::<windows::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS>() as u32,
-                ..Default::default()
-            };
-            windows::Win32::System::ProcessStatus::GetProcessMemoryInfo(
-                windows::Win32::System::Threading::GetCurrentProcess(),
-                &mut pmc,
-                pmc.cb,
-            )
-            .unwrap();
-            pmc.WorkingSetSize
-        }
-    }
-
-    #[test]
-    fn virtual_alloc_mem_reset_behavior_on_pagefile_mapping() {
-        let p = super::PagedRgba::allocate(128, 128).unwrap(); // 64 KiB
-        // Write non-zero pattern directly through copy_region source after a synthetic band write.
-        p.inner.write_band(0, 128, &vec![0xAB; 128 * 128 * 4]);
-        let base = p.inner.base;
-        unsafe {
-            let ws_before = working_set_bytes();
-            let r = VirtualAlloc(
-                Some(base as *const _),
-                64 * 1024,
-                MEM_RESET,
-                PAGE_READWRITE,
-            );
-            let ws_after = working_set_bytes();
-            println!("MEM_RESET working set before={ws_before} after={ws_after}");
-            let err = std::io::Error::last_os_error();
-            let after = std::slice::from_raw_parts(base as *const u8, 64 * 1024);
-            let non_ab = after.iter().filter(|&&b| b != 0xAB).count();
-            println!(
-                "MEM_RESET probe on pagefile-backed mapping: returned_ptr={:?}, os_error={:?}, changed_bytes={non_ab}/65536",
-                r, err
-            );
-            // Restore contents in case MEM_RESET touched them.
-            p.inner.write_band(0, 128, &vec![0xAB; 128 * 128 * 4]);
-        }
-    }
-}
-
-#[cfg(test)]
-mod concurrency_trim_tests {
+mod concurrency_read_tests {
     use super::*;
 
     #[test]
-    fn concurrent_copy_and_trim_never_read_stale_pointers() {
-        let p = PagedRgba::allocate(2048, 2048).unwrap(); // 16 MiB, spans multiple pages
+    fn concurrent_copy_reads_consistent_rows() {
+        let p = PagedRgba::allocate(2048, 2048).unwrap();
         let band: Vec<u8> = (0..(2048 * 128 * 4)).map(|i| (i % 251) as u8).collect();
         for y0 in (0..2048).step_by(128) {
             p.inner.write_band(y0, 128, &band);
@@ -861,15 +786,14 @@ mod concurrency_trim_tests {
                 let mut out = vec![0u8; 512 * 512 * 4];
                 while !s.load(Ordering::Relaxed) {
                     assert!(a.copy_region(100, 300, 512, 512, &mut out));
-                    
                 }
             }));
         }
-        // Verify expected byte value at (100,300): index = 100*4 + (300%128)*2048*4
         let expected0 = band[100 * 4 + (300 % 128) * 2048 * 4];
         for _ in 0..40 {
-            arc.trim_working_set();
-            arc.trim_virtual_unlock();
+            let mut out = [0u8; 4];
+            assert!(arc.copy_region(100, 300, 1, 1, &mut out));
+            assert_eq!(out[0], expected0);
         }
         stop.store(true, Ordering::Relaxed);
         for h in handles {

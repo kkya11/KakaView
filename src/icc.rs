@@ -1,20 +1,18 @@
 //! 嵌入 ICC profile 到 sRGB 的色彩管理转换（优先 mscms 原地转换，失败回退 WIC；失败时原样保留像素）。
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use image::{ImageDecoder, RgbaImage};
-use windows::Win32::Foundation::{GENERIC_READ, RPC_E_CHANGED_MODE};
+use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICColorContext, IWICImagingFactory,
-    WICColorContextProfile, WICDecodeMetadataCacheOnDemand,
+    WICColorContextProfile,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
-use windows::core::PCWSTR;
 
 const PROFILE_CACHE_CAP: usize = 32;
 
@@ -173,20 +171,8 @@ fn extract_uncached_non_srgb_rgb_icc(path: &Path) -> Option<Vec<u8>> {
 }
 
 fn extract_wic_profile(path: &Path) -> Option<Vec<u8>> {
-    let mut filename: Vec<u16> = path.as_os_str().encode_wide().collect();
-    if filename.contains(&0) {
-        return None;
-    }
-    filename.push(0);
     with_wic_factory(|factory| unsafe {
-        let decoder = factory
-            .CreateDecoderFromFilename(
-                PCWSTR(filename.as_ptr()),
-                None,
-                GENERIC_READ,
-                WICDecodeMetadataCacheOnDemand,
-            )
-            .ok()?;
+        let decoder = crate::fast_preview::open_wic_decoder_shared(factory, path).ok()?;
         let frame = decoder.GetFrame(0).ok()?;
         let mut count = 0u32;
         if frame.GetColorContexts(&mut [], &mut count).is_err() || count == 0 {

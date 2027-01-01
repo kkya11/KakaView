@@ -1,5 +1,4 @@
 //! 原像素视口引擎：流式/分页底图 + 带出血边的原像素瓦片 + PDF/AI 矢量精确密度重绘。
-use image::ImageDecoder as _;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -76,6 +75,7 @@ struct EngineSource {
     failures: HashMap<TileKey, u8>,
     retry_after: HashMap<TileKey, Instant>,
     store: Option<Arc<PixelStore>>,
+    store_started: bool,
     file_stamp: Option<FileStamp>,
     last_stamp_check: Instant,
 }
@@ -115,7 +115,6 @@ struct TileJob {
     is_vector: bool,
     pdf_base_scale: f32,
     generation: u64,
-    prefer_paged: bool,
     paged: Option<Arc<PixelStore>>,
     cancel: Arc<AtomicBool>,
 }
@@ -136,7 +135,6 @@ impl Clone for TileJob {
             is_vector: self.is_vector,
             pdf_base_scale: self.pdf_base_scale,
             generation: self.generation,
-            prefer_paged: self.prefer_paged,
             paged: self.paged.clone(),
             cancel: Arc::new(AtomicBool::new(false)),
         }
@@ -675,27 +673,18 @@ fn decode_tile_job(
         });
     }
 
-    let paged_ref = job.paged.clone().or_else(|| pixel_store::lookup(path, page));
-    if let Some(store) = paged_ref.as_ref() {
+    if let Some(store) = job.paged.as_ref().filter(|s| s.is_complete() && !s.is_failed() && !s.is_cancelled()) {
         let mut raw = vec![0u8; (pw as usize) * (ph as usize) * 4];
-        let res = store.wait_read_region(
-            [px, py, pw, ph],
-            &mut raw,
-            cancel,
-            Duration::from_millis(800),
-        );
-        match res {
+        match store.read_region([px, py, pw, ph], &mut raw) {
             StoreReadResult::Ready => {
+                store.touch();
                 let mut img = image::RgbaImage::from_raw(pw, ph, raw).ok_or("原像素仓库缓冲无效")?;
                 apply_icc_if_needed(&mut img, store.icc.as_deref(), false);
                 let out = resize_if_needed(img, job.scale, 1.0);
                 return Ok((out, [px as f32, py as f32, pw as f32, ph as f32], job.scale));
             }
-            StoreReadResult::Cancelled => return Err(ERR_CANCELLED.into()),
-            StoreReadResult::Pending | StoreReadResult::Failed => {
-                // 仓库填充极慢或失败时，回退到当前 worker 自己的 WIC 解码器读取该小块，
-                // 绝不整图解压，也绝不因此进入永久退避。
-            }
+            StoreReadResult::Cancelled if cancel() => return Err(ERR_CANCELLED.into()),
+            StoreReadResult::Cancelled | StoreReadResult::Pending | StoreReadResult::Failed => {}
         }
     }
 
@@ -919,14 +908,8 @@ fn logical_size_of(path: &Path, kind: FileKind, pdf_base_scale: f32, page: usize
         }
     }
     if matches!(kind, FileKind::Pdf | FileKind::AiPdf) {
-        if let Some((pw, ph)) = pdf_page_pts_for_page(path, page) {
-            return (
-                (pw * pdf_base_scale).round().max(1.0) as u32,
-                (ph * pdf_base_scale).round().max(1.0) as u32,
-            );
-        }
-        // PDFium 锁正被后台渲染占用：不返回伪造的 1920x1080，用上一张已知缓存或 1x1 占位，
-        // 底图渲染完成（BaseReady）会立即用真实尺寸覆盖。
+        // UI 线程不在此处 load_pdf_from_file：只查缓存，未命中先用 1x1 占位，
+        // 后台 BaseReady 到达后立即用真实页尺寸覆盖。
         if let Some((pw, ph)) = cached_pdf_page_pts_any_stamp(path, page) {
             return (
                 (pw * pdf_base_scale).round().max(1.0) as u32,
@@ -935,21 +918,11 @@ fn logical_size_of(path: &Path, kind: FileKind, pdf_base_scale: f32, page: usize
         }
         return (1, 1);
     }
-    if let Ok(r) = image::ImageReader::open(path).and_then(|r| r.with_guessed_format()) {
-        if let Ok(d) = r.into_dimensions() {
-            return apply_exif_dims(d, path);
-        }
+    let probe = pixel_store::file_probe(path);
+    if probe.stamp.is_some() {
+        return probe.oriented_dims();
     }
     (1920, 1080)
-}
-
-fn apply_exif_dims(dims: (u32, u32), path: &Path) -> (u32, u32) {
-    let o = crate::exif_meta::exif_orientation(path);
-    if matches!(o, 5..=8) {
-        (dims.1, dims.0)
-    } else {
-        dims
-    }
 }
 
 struct PdfPageCacheEntry {
@@ -1206,6 +1179,7 @@ impl ViewEngine {
             1.0
         };
         let (lw, lh) = logical_size_of(path, kind, pdf_base_scale, page);
+        let stamp = file_stamp(path);
 
         let mut src = EngineSource {
             key: key.clone(),
@@ -1225,8 +1199,9 @@ impl ViewEngine {
             pending: HashSet::new(),
             failures: HashMap::new(),
             retry_after: HashMap::new(),
-            store: None,
-            file_stamp: file_stamp(path),
+            store: pixel_store::lookup_complete(path, page, stamp),
+            store_started: false,
+            file_stamp: stamp,
             last_stamp_check: Instant::now(),
         };
         if let Some((img, _)) = initial_fit {
@@ -1242,13 +1217,6 @@ impl ViewEngine {
             };
             src.fit_tex = Some(load_color_tex(ctx, "eng-fit-init", ci, FIT_TEX_OPTS));
             src.fit_scale = fs.max(1e-4);
-        }
-        if lw >= 1 && lh >= 1 && pixel_store::supports_pixel_store(kind, path) {
-            let ctx_bg = ctx.clone();
-            src.store = pixel_store::get_or_start(path, page, kind, lw, lh, Arc::new(move || {
-                crate::window_shell::wake_repaint();
-                ctx_bg.request_repaint();
-            }));
         }
         self.current = Some(src);
 
@@ -1289,6 +1257,7 @@ impl ViewEngine {
         if let Ok(mut cache) = pdf_page_info_cache().lock() {
             cache.retain(|(p, _), _| p != path);
         }
+        pixel_store::release_probe(path);
         release_worker_caches_for_path(path);
 
         pixel_store::release_path(path);
@@ -1352,9 +1321,6 @@ impl ViewEngine {
                     || (!src.pending.contains(k)
                         && now.saturating_duration_since(t) < Duration::from_millis(250))
             }) {
-                return true;
-            }
-            if src.store.as_ref().is_some_and(|s| !s.is_complete() && !s.is_failed()) {
                 return true;
             }
         }
@@ -1493,9 +1459,8 @@ impl ViewEngine {
         self.ready_uploads
             .retain(|r| r.generation == cur_gen && cur_key.as_ref() == Some(&r.source_key));
 
-        let mut drained_any = false;
+        let mut reconciled_pending = false;
         for res in global_scheduler().drain_results() {
-            drained_any = true;
             global_scheduler().release_result(&res.job_id, res.generation);
             if res.generation != self.generation {
                 continue;
@@ -1506,6 +1471,7 @@ impl ViewEngine {
             if src.key != res.source_key {
                 continue;
             }
+            reconciled_pending = true;
             src.pending.remove(&res.job_id);
             src.retry_after.remove(&res.job_id);
             if res.color_image.is_some() {
@@ -1530,27 +1496,29 @@ impl ViewEngine {
         }
 
         if let Some(src) = self.current.as_mut() {
-            let live = global_scheduler().live_keys(&src.key, self.generation);
-            let queued_upload: HashSet<TileKey> = self
-                .ready_uploads
-                .iter()
-                .map(|r| r.job_id.clone())
-                .collect();
-            src.pending
-                .retain(|k| live.contains(k) || queued_upload.contains(k));
-            let cutoff = Instant::now()
-                .checked_sub(Duration::from_secs(30))
-                .unwrap_or_else(Instant::now);
-            src.retry_after.retain(|_, t| *t > cutoff);
-            src.failures.retain(|k, _| {
-                src.retry_after.contains_key(k)
-                    || src.pending.contains(k)
-                    || src.tiles.contains_key(k)
-                    || live.contains(k)
-            });
-
-            if src.store.is_none() && pixel_store::supports_pixel_store(src.kind, &src.key.0) {
-                src.store = pixel_store::lookup(&src.key.0, src.key.1);
+            if src.store.as_ref().is_some_and(|s| s.is_cancelled() || s.is_failed()) {
+                src.store = None;
+                src.store_started = false;
+            }
+            if reconciled_pending {
+                let live = global_scheduler().live_keys(&src.key, self.generation);
+                let queued_upload: HashSet<TileKey> = self
+                    .ready_uploads
+                    .iter()
+                    .map(|r| r.job_id.clone())
+                    .collect();
+                src.pending
+                    .retain(|k| live.contains(k) || queued_upload.contains(k));
+                let cutoff = Instant::now()
+                    .checked_sub(Duration::from_secs(30))
+                    .unwrap_or_else(Instant::now);
+                src.retry_after.retain(|_, t| *t > cutoff);
+                src.failures.retain(|k, _| {
+                    src.retry_after.contains_key(k)
+                        || src.pending.contains(k)
+                        || src.tiles.contains_key(k)
+                        || live.contains(k)
+                });
             }
 
             if src.last_stamp_check.elapsed() >= Duration::from_millis(500) {
@@ -1603,7 +1571,7 @@ impl ViewEngine {
             }
         }
 
-        if changed || !self.ready_uploads.is_empty() || drained_any {
+        if changed || !self.ready_uploads.is_empty() {
             global_scheduler().request_repaint();
         }
         changed
@@ -1643,22 +1611,8 @@ impl ViewEngine {
             flip_v,
             checker,
         );
-        if let Some(src) = self.current.as_mut() {
-            src.lru.retain(|k| src.tiles.contains_key(k));
-            let mut seen = HashSet::new();
-            src.lru.retain(|k| seen.insert(k.clone()));
-            let live = global_scheduler().live_keys(&src.key, self.generation);
-            let queued_upload: HashSet<TileKey> = self
-                .ready_uploads
-                .iter()
-                .map(|r| r.job_id.clone())
-                .collect();
-            src.pending
-                .retain(|k| live.contains(k) || queued_upload.contains(k));
-            prune_lru(src);
-            if self.has_work_in_progress() {
-                ctx.request_repaint_after(Duration::from_millis(16));
-            }
+        if self.has_work_in_progress() {
+            ctx.request_repaint_after(Duration::from_millis(16));
         }
         result
     }
@@ -1833,7 +1787,7 @@ impl ViewEngine {
         ];
         src.tick = src.tick.wrapping_add(1);
 
-        let base_tex = src.fit_tex.as_ref().unwrap_or(fallback_base_tex);
+        let base_tex = src.fit_tex.as_ref().unwrap_or(fallback_base_tex).clone();
         let fit_uv_sub = |x0: f32, y0: f32, x1: f32, y1: f32| -> [f32; 4] {
             [
                 (x0 / lw).clamp(0.0, 1.0),
@@ -1854,12 +1808,20 @@ impl ViewEngine {
         };
 
         if skip_tiles {
-            draw_quad(base_tex, [0.0, 0.0, lw, lh], [0.0, 0.0, 1.0, 1.0], false);
+            if !src.is_vector {
+                src.store = None;
+                src.store_started = false;
+            }
+            draw_quad(&base_tex, [0.0, 0.0, lw, lh], [0.0, 0.0, 1.0, 1.0], false);
             let dropped = global_scheduler().reconcile(&src.key, self.generation, &HashSet::new());
             for id in dropped {
                 src.pending.remove(&id);
             }
             return true;
+        }
+
+        if !src.is_vector {
+            ensure_lazy_store(src, ui.ctx());
         }
 
         let total_core_px_w = (lw * tile_scale).ceil().max(1.0) as i32;
@@ -1964,6 +1926,7 @@ impl ViewEngine {
                     }
                 }
                 if hit {
+                    touch_lru_key(src, &key);
                     drawn_set.insert(key.clone());
                     wanted_now.insert(key);
                     continue;
@@ -2068,7 +2031,7 @@ impl ViewEngine {
                     for ur in subtract_rects(cell, &cuts) {
                         let (ux0, uy0, ux1, uy1) = (ur[0], ur[1], ur[2], ur[3]);
                         draw_quad(
-                            base_tex,
+                            &base_tex,
                             [ux0, uy0, ux1 - ux0, uy1 - uy0],
                             fit_uv_sub(ux0, uy0, ux1, uy1),
                             axis_aligned,
@@ -2117,6 +2080,7 @@ impl ViewEngine {
             if let Some(m) = src.tiles.get_mut(&k) {
                 m.last_used = src.tick;
             }
+            touch_lru_key(src, &k);
         }
 
         let dropped = global_scheduler().reconcile(&src.key, self.generation, &wanted_now);
@@ -2186,6 +2150,16 @@ fn subtract_rects(cell: [f32; 4], cuts: &[[f32; 4]]) -> Vec<[f32; 4]> {
         .collect()
 }
 
+fn touch_lru_key(src: &mut EngineSource, key: &TileKey) {
+    if let Some(pos) = src.lru.iter().position(|k| k == key) {
+        if let Some(existing) = src.lru.remove(pos) {
+            src.lru.push_back(existing);
+        }
+    } else if src.tiles.contains_key(key) {
+        src.lru.push_back(key.clone());
+    }
+}
+
 fn insert_tile_entry(
     src: &mut EngineSource,
     key: TileKey,
@@ -2211,10 +2185,45 @@ fn insert_tile_entry(
         .map(|old| old.byte_len)
         .unwrap_or(0);
     src.tile_bytes = src.tile_bytes.saturating_sub(prev).saturating_add(byte_len);
-    src.lru.retain(|k| k != &key);
     src.failures.remove(&key);
     src.retry_after.remove(&key);
-    src.lru.push_back(key);
+    touch_lru_key(src, &key);
+    prune_lru(src);
+}
+
+fn ensure_lazy_store(src: &mut EngineSource, ctx: &egui::Context) {
+    if let Some(s) = src.store.as_ref() {
+        if s.is_cancelled() || s.is_failed() {
+            src.store = None;
+            src.store_started = false;
+        } else if src.store_started || s.is_complete() {
+            return;
+        }
+    } else if src.store_started {
+        return;
+    }
+    if src.logical_width == 0 || src.logical_height == 0 {
+        return;
+    }
+    let probe = pixel_store::file_probe(&src.key.0);
+    if !probe.supports_store_ext || probe.is_cmyk {
+        return;
+    }
+    src.store_started = true;
+    let ctx_bg = ctx.clone();
+    let on_wake = Arc::new(move || {
+        crate::window_shell::wake_repaint();
+        ctx_bg.request_repaint();
+    });
+    src.store = pixel_store::get_or_start_with_probe(
+        &src.key.0,
+        src.key.1,
+        src.kind,
+        src.logical_width,
+        src.logical_height,
+        on_wake,
+        probe,
+    );
 }
 fn make_tile_job(
     src: &EngineSource,
@@ -2266,7 +2275,6 @@ fn make_tile_job(
             is_vector: true,
             pdf_base_scale: src.pdf_base_scale,
             generation,
-            prefer_paged: src.store.is_some(),
             paged: src.store.clone(),
             cancel: Arc::new(AtomicBool::new(false)),
         });
@@ -2317,8 +2325,7 @@ fn make_tile_job(
         is_vector: false,
         pdf_base_scale: src.pdf_base_scale,
         generation,
-        prefer_paged: src.store.is_some(),
-        paged: src.store.clone(),
+        paged: src.store.as_ref().filter(|s| s.is_complete()).map(Arc::clone),
         cancel: Arc::new(AtomicBool::new(false)),
     })
 }
@@ -2353,62 +2360,30 @@ fn core_uv(e: &TileCacheEntry, x0: f32, y0: f32, x1: f32, y1: f32) -> [f32; 4] {
     ]
 }
 
-fn select_lru_victims(
-    lru_order: &[TileKey],
-    last_used_and_bytes: &HashMap<TileKey, (u64, usize)>,
-    total_bytes: usize,
-    budget: usize,
-    tick: u64,
-) -> (Vec<TileKey>, usize) {
-    let mut victims = Vec::new();
-    let mut bytes = total_bytes;
-    if bytes <= budget {
-        return (victims, bytes);
-    }
-    for k in lru_order {
-        if bytes <= budget {
-            break;
-        }
-        if let Some(&(lu, b)) = last_used_and_bytes.get(k) {
-            if lu < tick {
-                victims.push(k.clone());
-                bytes = bytes.saturating_sub(b);
-            }
-        }
-    }
-    (victims, bytes)
-}
-
 fn prune_lru(src: &mut EngineSource) {
-    let mut keys: Vec<(u64, TileKey)> = src
+    if src.tile_bytes <= MAX_TILE_CACHE_BYTES {
+        return;
+    }
+    src.lru.retain(|k| src.tiles.contains_key(k));
+    let mut ordered: Vec<(u64, TileKey)> = src
         .tiles
         .iter()
         .map(|(k, e)| (e.last_used, k.clone()))
         .collect();
-    keys.sort_by_key(|(t, _)| *t);
-    let ordered: Vec<TileKey> = keys.into_iter().map(|(_, k)| k).collect();
-    src.lru = ordered.iter().cloned().collect();
-
-    if src.tile_bytes <= MAX_TILE_CACHE_BYTES {
-        return;
+    ordered.sort_by_key(|(t, _)| *t);
+    let mut bytes = src.tile_bytes;
+    let mut keep = VecDeque::with_capacity(ordered.len());
+    for (lu, k) in ordered {
+        if bytes > MAX_TILE_CACHE_BYTES && lu < src.tick {
+            if let Some(e) = src.tiles.remove(&k) {
+                bytes = bytes.saturating_sub(e.byte_len);
+            }
+        } else {
+            keep.push_back(k);
+        }
     }
-    let lu_bytes: HashMap<TileKey, (u64, usize)> = src
-        .tiles
-        .iter()
-        .map(|(k, e)| (k.clone(), (e.last_used, e.byte_len)))
-        .collect();
-    let (victims, remaining) = select_lru_victims(
-        &ordered,
-        &lu_bytes,
-        src.tile_bytes,
-        MAX_TILE_CACHE_BYTES,
-        src.tick,
-    );
-    for k in victims {
-        drop(src.tiles.remove(&k));
-    }
-    src.tile_bytes = remaining.min(src.tiles.values().map(|e| e.byte_len).sum());
-    src.lru.retain(|k| src.tiles.contains_key(k));
+    src.tile_bytes = bytes;
+    src.lru = keep;
 }
 
 /// 超出 GPU `max_texture_side` 的纹理会让 egui_glow 在帧末上传时直接 assert panic，这里先等比缩小。
@@ -2690,48 +2665,22 @@ pub fn read_lightweight_meta_cancellable(
         }
     }
     if kind == FileKind::Raster {
-        if let Ok(r) = image::ImageReader::open(path).and_then(|r| r.with_guessed_format()) {
-            if let Ok((rw, rh)) = r.into_dimensions() {
-                let (w, h) = apply_exif_dims((rw, rh), path);
-                let (color_mode, bit_depth, icc_present) = image::ImageReader::open(path)
-                    .ok()
-                    .and_then(|r| r.with_guessed_format().ok())
-                    .and_then(|r| r.into_decoder().ok())
-                    .map(|mut d| {
-                        let ct = d.original_color_type();
-                        let ch = ct.channel_count().max(1) as u16;
-                        let bd = ct.bits_per_pixel() / ch;
-                        let cm = match ct {
-                            image::ExtendedColorType::Cmyk8 | image::ExtendedColorType::Cmyk16 => {
-                                "CMYK 颜色"
-                            }
-                            image::ExtendedColorType::L8
-                            | image::ExtendedColorType::L16
-                            | image::ExtendedColorType::La8
-                            | image::ExtendedColorType::La16 => "灰度",
-                            _ => "RGB 颜色",
-                        };
-                        (
-                            cm.to_string(),
-                            format!("{bd} 位/通道"),
-                            d.icc_profile().ok().flatten().is_some(),
-                        )
-                    })
-                    .unwrap_or_else(|| ("RGB 颜色".into(), "8 位/通道".into(), false));
-                return Ok((
-                    FileMeta {
-                        width: w,
-                        height: h,
-                        page_count: 1,
-                        color_mode,
-                        bit_depth,
-                        icc_present,
-                        channels: 3,
-                        ..Default::default()
-                    },
-                    1,
-                ));
-            }
+        let probe = pixel_store::file_probe(path);
+        if probe.stamp.is_some() {
+            let (w, h) = probe.oriented_dims();
+            return Ok((
+                FileMeta {
+                    width: w,
+                    height: h,
+                    page_count: 1,
+                    color_mode: probe.color_mode.clone(),
+                    bit_depth: probe.bit_depth.clone(),
+                    icc_present: probe.icc.is_some(),
+                    channels: 3,
+                    ..Default::default()
+                },
+                1,
+            ));
         }
     }
     Err("轻量元信息读取不支持该格式".into())
@@ -2741,6 +2690,64 @@ pub fn read_lightweight_meta_cancellable(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TestDirGuard(std::path::PathBuf);
+    impl Drop for TestDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn raster_lazy_store_starts_only_when_tiles_needed() {
+        let dir = std::env::temp_dir().join(format!(
+            "kv_lazy_draw_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _guard = TestDirGuard(dir.clone());
+        let path = dir.join("draw_lazy.png");
+        image::RgbaImage::from_pixel(400, 300, image::Rgba([10, 20, 30, 255]))
+            .save(&path)
+            .unwrap();
+        crate::pixel_store::release_path(&path);
+        let ctx = egui::Context::default();
+        let mut engine = ViewEngine::new();
+        engine.open(&ctx, &path, 0, FileKind::Raster, None);
+        assert!(crate::pixel_store::lookup(&path, 0).is_none());
+        let fb = dummy_tex(&ctx);
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            ui.set_clip_rect(rect);
+            engine.draw(ui, rect, &fb, rect.center(), 0.2, 0.0, false, false, false);
+        });
+        assert!(
+            crate::pixel_store::lookup(&path, 0).is_none(),
+            "fit-scale draw must not create PixelStore"
+        );
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            ui.set_clip_rect(rect);
+            engine.draw(ui, rect, &fb, rect.center(), 1.0, 0.0, false, false, false);
+        });
+        let store = crate::pixel_store::lookup(&path, 0)
+            .expect("1:1 draw must lazily start PixelStore");
+        assert_eq!((store.width, store.height), (400, 300));
+        if let Some(src) = engine.current.as_mut() {
+            src.pending.clear();
+            src.retry_after.clear();
+        }
+        assert!(
+            !engine.has_work_in_progress(),
+            "background store fill alone must not drive 16ms repaint loop"
+        );
+        drop(store);
+        crate::pixel_store::release_path(&path);
+        std::fs::remove_file(&path).ok();
+    }
 
     fn dummy_tex(ctx: &egui::Context) -> TextureHandle {
         ctx.load_texture(
@@ -2789,7 +2796,6 @@ mod tests {
             is_vector: false,
             pdf_base_scale: 1.0,
             generation,
-            prefer_paged: false,
             paged: None,
             cancel: Arc::new(AtomicBool::new(false)),
         }
@@ -2941,28 +2947,60 @@ mod tests {
     }
 
     #[test]
-    fn prune_lru_selection_respects_budget_and_never_evicts_visible() {
-        let mut map = HashMap::new();
-        let mut order = Vec::new();
-        // 100 tiles * 1MB = 100MB; budget 96MB -> must evict 4 non-visible tiles
-        for i in 0..100u64 {
-            let k = TileKey {
-                scale_bucket: 1000,
-                tx: i as i32,
-                ty: 0,
-            };
-            let lu = if i < 6 { 10 } else { 5 }; // 6 visible (tick=10), rest non-visible
-            map.insert(k.clone(), (lu, 1024 * 1024));
-            order.push(k);
+    fn prune_lru_only_evicts_over_budget_and_protects_visible() {
+        let ctx = egui::Context::default();
+        let make_src = |key: &str| EngineSource {
+            key: (PathBuf::from(key), 0),
+            kind: FileKind::Raster,
+            logical_width: 4096,
+            logical_height: 4096,
+            page_count: 1,
+            pdf_base_scale: 1.0,
+            is_vector: false,
+            preview_only: false,
+            fit_tex: None,
+            fit_scale: 1.0,
+            tiles: HashMap::new(),
+            lru: VecDeque::new(),
+            tile_bytes: 0,
+            tick: 1,
+            pending: HashSet::new(),
+            failures: HashMap::new(),
+            retry_after: HashMap::new(),
+            store: None,
+            store_started: false,
+            file_stamp: None,
+            last_stamp_check: Instant::now(),
+        };
+        let tex = load_color_tex(
+            &ctx,
+            "lru-test",
+            egui::ColorImage::from_rgba_unmultiplied([4, 4], &vec![255u8; 64]),
+            TextureOptions::LINEAR,
+        );
+        let mut src = make_src("lru.png");
+        let big = MAX_TILE_CACHE_BYTES / 3;
+        for i in 0..3 {
+            let k = TileKey { scale_bucket: 1000, tx: i, ty: 0 };
+            insert_tile_entry(&mut src, k, tex.clone(), [0.0, 0.0, 4.0, 4.0], [0.0, 0.0, 4.0, 4.0], 1.0, big);
+            src.tick += 1;
         }
-        // put visible ones at front of LRU order to verify they are still protected
-        let (victims, remaining) =
-            select_lru_victims(&order, &map, 100 * 1024 * 1024, 96 * 1024 * 1024, 10);
-        assert_eq!(victims.len(), 4);
-        assert_eq!(remaining, 96 * 1024 * 1024);
-        for v in &victims {
-            assert!(map[v].0 < 10);
+        assert_eq!(src.tiles.len(), 3);
+        let visible_key = TileKey { scale_bucket: 1000, tx: 2, ty: 0 };
+        src.tiles.get_mut(&visible_key).unwrap().last_used = 100;
+        let k = TileKey { scale_bucket: 1000, tx: 3, ty: 0 };
+        insert_tile_entry(&mut src, k, tex.clone(), [0.0, 0.0, 4.0, 4.0], [0.0, 0.0, 4.0, 4.0], 1.0, big);
+        assert_eq!(src.tiles.len(), 3, "oldest non-visible evicted to fit budget");
+        assert!(src.tiles.contains_key(&visible_key));
+
+        let mut fresh = make_src("lru-fresh.png");
+        for i in 0..3 {
+            let k = TileKey { scale_bucket: 1000, tx: i, ty: 1 };
+            insert_tile_entry(&mut fresh, k, tex.clone(), [0.0, 0.0, 4.0, 4.0], [0.0, 0.0, 4.0, 4.0], 1.0, 1024);
         }
+        prune_lru(&mut fresh);
+        assert_eq!(fresh.tiles.len(), 3);
+        assert_eq!(fresh.tile_bytes, 3 * 1024);
     }
 
 

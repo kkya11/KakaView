@@ -18,7 +18,8 @@
 - 主程序是 `src/main.rs`（crate 根、应用主循环、画布交互与绘制），业务库在 `src/lib.rs` 及各模块中。
 - 窗口与界面：`src/window_shell.rs`（无边框窗口、原生消息处理）、`src/ui_chrome.rs`（顶栏）、`src/ui_toolbar.rs`（底部工具栏）、`src/ui_drawers.rs`（抽屉面板）、`src/ui_dialogs.rs`（业务弹窗）、`src/ui_modals.rs`（欢迎页/帮助）、`src/ui_settings.rs`（设置与关于）、`src/theme.rs`（主题色与设计尺寸常量）、`src/widgets.rs`（通用控件）。
 - 看图内核与解码：`src/view_engine.rs`（瓦片调度、GPU 纹理缓存、坐标映射）、`src/state.rs`（`ViewerState` 状态与动作分发）、`src/pixel_store.rs`（每图原像素仓库）、`src/paged_image.rs`、`src/region_decoder.rs`、`src/png_stream.rs`、`src/decode.rs`。
-- 应用内更新：`src/updater.rs`。启动安装器必须使用 PowerShell `-EncodedCommand`（UTF-16LE）配合环境变量传递中文路径，不要改回 `.cmd` / `.bat`（中文 Windows 按 GBK 读取会导致中文路径乱码）。
+- 应用内更新：`src/updater.rs`（同时提供共享的 `pub(crate)` WinHttp 下载与 SHA-256 校验）。启动安装器必须使用 PowerShell `-EncodedCommand`（UTF-16LE）配合环境变量传递中文路径，不要改回 `.cmd` / `.bat`（中文 Windows 按 GBK 读取会导致中文路径乱码）。
+- 按需组件：老版 AI / EPS 的 Ghostscript 运行时不随包分发，由 `src/gs_runtime.rs` 负责按需下载、校验、免管理员解压安装到 `%LOCALAPPDATA%\KakaView\runtime\gs`；不要把它重新加回打包脚本或 `RUNTIME_COMPONENTS` 必装清单。原像素仓库（`src/pixel_store.rs`）为按需惰性填充（放大需要原像素瓦片时才启动），淘汰遵循按物理内存比例计算的动态预算与 LRU。
 - 资源管理器缩略图组件：`shell-thumb/`（独立 crate，编译产物为 `kakaview_thumb.dll`）。
 - 文件关联与安装卸载：`src/assoc.rs`（HKCU 文件关联/右键菜单）、`src/install.rs`（便携模式安装/卸载）、`installer/kakaview.iss`（Inno Setup 安装与卸载）。
 

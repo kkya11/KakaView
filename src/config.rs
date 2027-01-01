@@ -144,6 +144,8 @@ pub struct AppConfig {
     /// 用户自定义图片标签（小写归一化存储，key 为规范化路径字符串）
     #[serde(default)]
     pub tags: std::collections::HashMap<String, Vec<String>>,
+    #[serde(skip)]
+    pub tags_rev: u64,
     /// 上次窗口位置与尺寸（逻辑像素）
     #[serde(default)]
     pub window_x: Option<f32>,
@@ -343,6 +345,7 @@ impl Default for AppConfig {
             thumb_open: false,
             last_dir: None,
             tags: std::collections::HashMap::new(),
+            tags_rev: 0,
             window_x: None,
             window_y: None,
             window_w: None,
@@ -615,6 +618,7 @@ impl AppConfig {
         } else {
             self.tags.insert(key, cleaned);
         }
+        self.tags_rev = self.tags_rev.wrapping_add(1);
     }
 }
 

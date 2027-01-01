@@ -18,7 +18,9 @@ use windows::Win32::Graphics::Imaging::{
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+    STGM_READ, STGM_SHARE_DENY_NONE,
 };
+use windows::Win32::UI::Shell::SHCreateStreamOnFileEx;
 use windows::core::{Interface, PCWSTR};
 
 use crate::decode::{DecodedImage, FileKind, FileMeta, apply_exif_orientation};
@@ -51,6 +53,26 @@ pub(crate) fn wic_factory() -> Option<IWICImagingFactory> {
         *slot.borrow_mut() = Some(factory.clone());
         Some(factory)
     })
+}
+
+/// 以共享读写/删除方式（STGM_SHARE_DENY_NONE）打开图片文件并交给 WIC 流式解码，
+/// 避免缓存的解码器持有独占文件锁，导致外部软件（PS / 画图）覆盖保存该图片时报“文件被占用”。
+pub(crate) unsafe fn open_wic_decoder_shared(
+    factory: &IWICImagingFactory,
+    path: &Path,
+) -> windows::core::Result<IWICBitmapDecoder> {
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    unsafe {
+        let stream = SHCreateStreamOnFileEx(
+            PCWSTR(wide.as_ptr()),
+            STGM_READ.0 | STGM_SHARE_DENY_NONE.0,
+            0x80, // FILE_ATTRIBUTE_NORMAL
+            false,
+            None,
+        )?;
+        factory.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
+    }
 }
 
 fn min_source_pixels_for_target(target_edge: u32) -> u64 {
@@ -125,22 +147,14 @@ pub(crate) fn decode_raster_region(
     page: usize,
     requested: [u32; 4],
 ) -> Result<RasterRegion, String> {
-    let mut filename: Vec<u16> = path.as_os_str().encode_wide().collect();
-    if filename.contains(&0) {
+    if path.as_os_str().encode_wide().any(|u| u == 0) {
         return Err("图片路径无效".into());
     }
-    filename.push(0);
 
     let orientation = crate::exif_meta::exif_orientation(path);
     let decoded: Result<RasterRegion, String> = unsafe {
         let factory = wic_factory().ok_or_else(|| "无法初始化 Windows 图片解码器".to_string())?;
-        let decoder = factory
-            .CreateDecoderFromFilename(
-                PCWSTR(filename.as_ptr()),
-                None,
-                GENERIC_READ,
-                WICDecodeMetadataCacheOnDemand,
-            )
+        let decoder = open_wic_decoder_shared(&factory, path)
             .map_err(|error| format!("图片格式暂不支持高清区域解码：{error}"))?;
         let frame = decoder
             .GetFrame(page as u32)
@@ -642,4 +656,44 @@ fn decode_jpeg(path: &Path, target_edge: Option<u32>) -> Option<DecodedImage> {
         kind: FileKind::Raster,
         gif_frames: Vec::new(),
     })
+}
+
+#[cfg(test)]
+mod shared_lock_tests {
+    use super::*;
+
+    #[test]
+    fn cached_wic_decoder_does_not_block_external_overwrite() {
+        let dir = std::env::temp_dir().join(format!(
+            "kv_wic_shared_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("shared.png");
+        image::RgbaImage::from_pixel(32, 24, image::Rgba([10, 20, 30, 255]))
+            .save(&path)
+            .unwrap();
+
+        let factory = wic_factory().expect("wic factory");
+        let dec1 = unsafe { open_wic_decoder_shared(&factory, &path) }.expect("first decoder");
+        let _frame1 = unsafe { dec1.GetFrame(0) }.unwrap();
+
+        let dec2 = unsafe { open_wic_decoder_shared(&factory, &path) }.expect("second decoder");
+
+        for attempt in 0..20 {
+            match image::RgbaImage::from_pixel(40, 30, image::Rgba([200, 10, 40, 255])).save(&path) {
+                Ok(()) => break,
+                Err(e) if attempt == 19 => panic!("external overwrite blocked after 20 tries: {e}"),
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+        }
+        drop(_frame1);
+        drop(dec1);
+        drop(dec2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

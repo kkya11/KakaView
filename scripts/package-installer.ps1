@@ -1,5 +1,6 @@
 ﻿param(
   [string]$Version = '',
+  [string]$Notes = '',
   [switch]$SkipPortableBuild
 )
 # Build KakaView, assemble the portable package via scripts/package.ps1, then compile
@@ -17,7 +18,7 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
   $Version = if ($m.Success) { $m.Groups[1].Value } else { '1.0.0' }
 }
 
-# 1. Build + stage portable package (produces dist\KakaView with trimmed Ghostscript & embedded icons)
+# 1. Build + stage portable package (produces dist\KakaView without bundled Ghostscript, with embedded icons)
 if (-not $SkipPortableBuild) {
   Write-Output '=== [1/3] Building portable package via scripts/package.ps1 ==='
   & (Join-Path $PSScriptRoot 'package.ps1') -Version $Version
@@ -27,7 +28,7 @@ if (-not $SkipPortableBuild) {
 }
 
 $StageDir = Join-Path $Root 'dist\KakaView'
-foreach ($required in @('kakaview.exe', '使用说明.txt', 'THIRD_PARTY_NOTICES.md', 'LICENSE', 'assets\pdfium.dll', 'assets\kakaview_thumb.dll', 'assets\gs\bin\gswin64c.exe')) {
+foreach ($required in @('kakaview.exe', '使用说明.txt', 'THIRD_PARTY_NOTICES.md', 'LICENSE', 'assets\pdfium.dll', 'assets\kakaview_thumb.dll')) {
   $p = Join-Path $StageDir $required
   if (-not (Test-Path -LiteralPath $p)) { throw "Staged file missing: $p (run without -SkipPortableBuild)" }
 }
@@ -80,7 +81,7 @@ $latest = [ordered]@{
   url     = "KakaView-Setup-$Version.exe"
   sha256  = $hash
   size    = (Get-Item -LiteralPath $OutExe).Length
-  notes   = "KakaView $Version 更新"
+  notes   = $(if ([string]::IsNullOrWhiteSpace($Notes)) { "KakaView $Version 更新" } else { $Notes })
 }
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText($LatestJson, ($latest | ConvertTo-Json -Depth 3), $utf8NoBom)

@@ -5,7 +5,6 @@
 
 use std::io::{Read, Seek, SeekFrom};
 use std::marker::PhantomData;
-use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -13,18 +12,16 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use image::{DynamicImage, RgbaImage, imageops};
 use pdfium_render::prelude::{FPDF_BITMAP, FPDF_DOCUMENT, FPDF_FILEACCESS, FPDF_PAGE, Pdfium};
-use windows::Win32::Foundation::{GENERIC_READ, RPC_E_CHANGED_MODE};
+use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, GUID_WICPixelFormat32bppCMYK,
     GUID_WICPixelFormat32bppRGBA, GUID_WICPixelFormat64bppCMYK, IWICBitmapDecoder,
     IWICBitmapFrameDecode, IWICFormatConverter, IWICImagingFactory, WICBitmapDitherTypeNone,
-    WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom, WICColorContextProfile,
-    WICDecodeMetadataCacheOnDemand, WICRect,
+    WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom, WICColorContextProfile, WICRect,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
 };
-use windows::core::PCWSTR;
 
 const FPDF_ERR_PASSWORD: u32 = 4;
 
@@ -435,19 +432,8 @@ impl RegionDecoder {
         }
 
         let factory = wic_factory()?;
-        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-        if wide.contains(&0) {
-            return Err("文件路径包含 NUL".into());
-        }
-        wide.push(0);
         unsafe {
-            let decoder = factory
-                .CreateDecoderFromFilename(
-                    PCWSTR(wide.as_ptr()),
-                    None,
-                    GENERIC_READ,
-                    WICDecodeMetadataCacheOnDemand,
-                )
+            let decoder = crate::fast_preview::open_wic_decoder_shared(&factory, path)
                 .map_err(|e| format!("WIC 打开图片失败: {e}"))?;
             let frame_count = decoder.GetFrameCount().unwrap_or(1);
             if frame_count == 0 {

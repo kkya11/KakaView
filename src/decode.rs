@@ -1277,28 +1277,33 @@ fn decode_gif(path: &Path) -> Result<DecodedImage, String> {
 
 static RENDER_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+pub const GS_NOT_INSTALLED_MSG: &str =
+    "老版 AI / EPS 预览组件（Ghostscript）尚未安装，请下载预览组件后再试";
+
+fn gs_bin_in_root(root: &Path) -> Option<PathBuf> {
+    let exe = root.join("bin").join("gswin64c.exe");
+    if exe.is_file() && root.join("bin").join("gsdll64.dll").is_file() {
+        Some(exe)
+    } else {
+        None
+    }
+}
+
 pub fn find_ghostscript() -> Option<PathBuf> {
-    let mut candidates = Vec::new();
+    if let Some(override_dir) = std::env::var_os("KAKAVIEW_GS_DIR").filter(|v| !v.is_empty()) {
+        return gs_bin_in_root(&PathBuf::from(override_dir));
+    }
+    let mut roots = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            candidates.push(
-                dir.join("assets")
-                    .join("gs")
-                    .join("bin")
-                    .join("gswin64c.exe"),
-            );
-            candidates.push(dir.join("gs").join("bin").join("gswin64c.exe"));
+            roots.push(dir.join("assets").join("gs"));
+            roots.push(dir.join("gs"));
             // 单文件部署：exe 同级 assets
         }
     }
-    candidates.push(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("assets")
-            .join("gs")
-            .join("bin")
-            .join("gswin64c.exe"),
-    );
-    candidates.into_iter().find(|p| p.is_file())
+    roots.push(crate::gs_runtime::install_dir());
+    roots.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets").join("gs"));
+    roots.iter().find_map(|root| gs_bin_in_root(root))
 }
 
 fn gs_root_dir(gs_exe: &Path) -> Option<PathBuf> {
@@ -1452,8 +1457,7 @@ pub fn render_ai_eps_cancellable(
     if is_cancelled() {
         return Err("已取消 Ghostscript 转换".to_string());
     }
-    let gs_exe = find_ghostscript()
-        .ok_or_else(|| "未找到内置 Ghostscript（assets/gs/bin/gswin64c.exe）".to_string())?;
+    let gs_exe = find_ghostscript().ok_or_else(|| GS_NOT_INSTALLED_MSG.to_string())?;
 
     let (run_dir, ascii_copy, search_paths) = prepare_gs_workspace(path)?;
     let base_dir = run_dir.parent().map(|p| p.to_path_buf());
@@ -2887,8 +2891,7 @@ pub fn decode_uncapped(
         }
         FileKind::AiEps | FileKind::Eps => {
             let target = if max_edge == 0 { 8000 } else { max_edge };
-            let gs_exe = find_ghostscript()
-                .ok_or_else(|| "未找到内置 Ghostscript（assets/gs/bin/gswin64c.exe）".to_string())?;
+            let gs_exe = find_ghostscript().ok_or_else(|| GS_NOT_INSTALLED_MSG.to_string())?;
             let (run_dir, ascii_copy, search_paths) = prepare_gs_workspace(path)?;
             let result = run_gs_inner(
                 path,

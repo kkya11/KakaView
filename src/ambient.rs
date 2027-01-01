@@ -123,10 +123,15 @@ impl AmbientBg {
 
     pub fn sync_with_view(
         &mut self,
+        enabled: bool,
         view: Option<&Arc<image::RgbaImage>>,
         current_path: Option<&Path>,
         recents: &[String],
     ) {
+        if !enabled {
+            self.stop_activity();
+            return;
+        }
         // 切图期间 view 可能短暂为 None 或只是 provisional 缩略图。
         // 若当前图的小预览已在内存中，直接用它生成模糊背景，避免重复解码磁盘大图；
         // 否则后台优先读缩略图缓存，在新背景就绪前继续保留上一张模糊背景。
@@ -175,6 +180,14 @@ impl AmbientBg {
                 let _ = self.tx.send(BgRequest::File(p));
             }
         }
+    }
+
+    /// 背景未启用时停止轮询重绘与淡入淡出，并丢弃尚未上屏的后台结果；
+    /// 已生成且键匹配的纹理保留在缓存中，重新开启时无需再次解码。
+    pub fn stop_activity(&mut self) {
+        while self.rx.try_recv().is_ok() {}
+        self.outgoing = None;
+        self.requested_key = self.current.as_ref().map(|f| f.key.clone());
     }
 
     fn poll(&mut self, ctx: &egui::Context) {

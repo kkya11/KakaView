@@ -860,7 +860,18 @@ fn build_font_definitions() -> FontDefinitions {
 /// 不整包加载 simsunb / seguisym / seguiemj 等大型系统兜底字体（合计约 25MB，双份驻留会吃掉 ~60MB），
 /// 符号与 Emoji 使用 egui 内置轻量字体兜底，字体字节通过 Cow::Borrowed 共享避免二次拷贝。
 pub fn install_fonts(ctx: &egui::Context) {
-    ctx.set_fonts(build_font_definitions());
+    static TEMPLATE: std::sync::OnceLock<FontDefinitions> = std::sync::OnceLock::new();
+    let installed = ctx.data_mut(|d| {
+        if d.get_temp::<bool>(egui::Id::new("kakaview-fonts-installed")).unwrap_or(false) {
+            true
+        } else {
+            d.insert_temp(egui::Id::new("kakaview-fonts-installed"), true);
+            false
+        }
+    });
+    if !installed {
+        ctx.set_fonts(TEMPLATE.get_or_init(build_font_definitions).clone());
+    }
     apply_visuals(ctx, active_theme());
 }
 

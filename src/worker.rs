@@ -1,4 +1,4 @@
-//! 多线程解码池：当前主图优先（最多 1 个 Full 并发），后台最多 3 个缩略图并发。
+//! 多线程解码池：当前主图优先（最多 1 个 Full 并发），后台最多 3 个缩略图并发，邻图 fit 预读最多 1 个并发。
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -12,78 +12,10 @@ use crate::decode::{self, DecodedImage};
 
 const MAX_FULL_RUNNING: usize = 1;
 const MAX_BG_RUNNING: usize = 3;
-const CACHE_WRITE_QUEUE_CAP: usize = 2;
-const CACHE_WRITE_WORKERS: usize = 2;
+const MAX_FIT_PREFETCH_RUNNING: usize = 1;
+const PREFETCH_FIT_EDGE: u32 = 1600;
 const THUMB_CACHE_WRITE_QUEUE_CAP: usize = 32;
 const PANIC_ERROR: &str = "解码器内部异常，已跳过该文件";
-
-type RenderCacheTask = (
-    PathBuf,
-    usize,
-    Arc<image::RgbaImage>,
-    decode::FileMeta,
-    decode::FileKind,
-    FileStamp,
-);
-
-struct RenderCacheWriter {
-    sender: mpsc::SyncSender<RenderCacheTask>,
-}
-
-fn render_cache_writer() -> &'static RenderCacheWriter {
-    static WRITER: OnceLock<RenderCacheWriter> = OnceLock::new();
-    WRITER.get_or_init(|| {
-        let (tx, rx) = mpsc::sync_channel::<RenderCacheTask>(CACHE_WRITE_QUEUE_CAP);
-        let rx = Arc::new(Mutex::new(rx));
-        for index in 0..CACHE_WRITE_WORKERS {
-            let rx_ref = Arc::clone(&rx);
-            if let Err(err) = thread::Builder::new()
-                .name(format!("kakaview-render-cache-{index}"))
-                .spawn(move || {
-                    loop {
-                        let task = { rx_ref.lock().unwrap().recv() };
-                        let Ok((path, page, rgba, meta, kind, stamp)) = task else {
-                            break;
-                        };
-                        if file_stamp(&path) != Some(stamp) {
-                            continue;
-                        }
-                        let item = DecodedImage {
-                            rgba,
-                            meta,
-                            kind,
-                            gif_frames: Vec::new(),
-                        };
-                        let _ = catch_unwind(AssertUnwindSafe(|| {
-                            crate::render_cache::store_for_stamp(&path, page, 3200, &item, stamp);
-                        }));
-                    }
-                })
-            {
-                eprintln!("无法启动渲染缓存写盘线程: {err}");
-            }
-        }
-        RenderCacheWriter { sender: tx }
-    })
-}
-
-fn enqueue_render_cache_store(
-    path: &Path,
-    page: usize,
-    decoded: &DecodedImage,
-    stamp: Option<FileStamp>,
-) {
-    if let Some(st) = stamp {
-        let _ = render_cache_writer().sender.try_send((
-            path.to_path_buf(),
-            page,
-            Arc::clone(&decoded.rgba),
-            decoded.meta.clone(),
-            decoded.kind,
-            st,
-        ));
-    }
-}
 
 type ThumbCacheTask = (
     PathBuf,
@@ -152,19 +84,6 @@ fn enqueue_thumb_cache_store(
         .try_send((path.to_path_buf(), page, small, source_dimensions, st));
 }
 
-fn is_full_render_cacheable(path: &Path) -> bool {
-    let kind = decode::detect_kind(path);
-    let pdf_like = matches!(kind, decode::FileKind::Pdf | decode::FileKind::AiPdf);
-    if pdf_like {
-        if decode::get_pdf_password(path).is_some() {
-            return false;
-        }
-        return true;
-    }
-    kind == decode::FileKind::Raster
-        && std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) >= 4 * 1024 * 1024
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum JobKey {
     Full {
@@ -175,11 +94,19 @@ pub enum JobKey {
         path: PathBuf,
         page: usize,
     },
+    FitPrefetch {
+        path: PathBuf,
+        page: usize,
+    },
 }
 
 impl JobKey {
     fn is_full(&self) -> bool {
         matches!(self, Self::Full { .. })
+    }
+
+    fn is_fit_prefetch(&self) -> bool {
+        matches!(self, Self::FitPrefetch { .. })
     }
 }
 
@@ -215,6 +142,7 @@ pub struct JobOutput {
     pub source_stamp: Option<FileStamp>,
 }
 
+#[derive(Clone)]
 struct Job {
     key: JobKey,
     priority: u8, // 0 = 当前图/当前页，1 = 邻图预取，2-3 = 缩略图
@@ -241,6 +169,7 @@ struct PoolState {
     cancelled_stamps: HashSet<u64>,
     full_running: usize,
     bg_running: usize,
+    fit_prefetch_running: usize,
     prefetch_running: usize,
     repaint_ctx: Option<egui::Context>,
     stop: bool,
@@ -274,18 +203,34 @@ impl PoolState {
                 return Some(job);
             }
         }
-        if self.bg_running >= MAX_BG_RUNNING {
+        if self.bg_running < MAX_BG_RUNNING
+            && let Some(index) = self
+                .jobs
+                .iter()
+                .enumerate()
+                .filter(|(_, job)| !job.key.is_full() && !job.key.is_fit_prefetch())
+                .min_by_key(|(pos, job)| (job.priority, u8::from(job.prefetch), *pos))
+                .map(|(pos, _)| pos)
+        {
+            self.bg_running += 1;
+            return self.jobs.remove(index);
+        }
+        if self.fit_prefetch_running >= MAX_FIT_PREFETCH_RUNNING {
             return None;
         }
         let index = self
             .jobs
             .iter()
             .enumerate()
-            .filter(|(_, job)| !job.key.is_full())
+            .filter(|(_, job)| job.key.is_fit_prefetch())
             .min_by_key(|(pos, job)| (job.priority, u8::from(job.prefetch), *pos))
             .map(|(pos, _)| pos)?;
-        self.bg_running += 1;
-        self.jobs.remove(index)
+        self.fit_prefetch_running += 1;
+        let job = self.jobs.remove(index).unwrap();
+        if job.prefetch {
+            self.prefetch_running += 1;
+        }
+        Some(job)
     }
 
     fn retain_jobs(&mut self, keep: impl Fn(&JobKey) -> bool) {
@@ -299,12 +244,12 @@ impl PoolState {
             }
             false
         });
-        // 在飞 Full 移除 pending 允许立即重新 submit，同时记录 stamp 取消旧任务；
+        // 在飞 Full / FitPrefetch 移除 pending 允许立即重新 submit，同时记录 stamp 取消旧任务；
         // Thumb 保留 pending 继续跑完写缓存。
         let cancelled_full_keys: Vec<JobKey> = self
             .pending
             .keys()
-            .filter(|key| key.is_full() && !keep(key))
+            .filter(|key| !matches!(key, JobKey::Thumb { .. }) && !keep(key))
             .cloned()
             .collect();
         for key in cancelled_full_keys {
@@ -335,9 +280,9 @@ impl PoolState {
             .pending
             .keys()
             .filter(|k| match k {
-                JobKey::Full { path: p, .. } | JobKey::Thumb { path: p, .. } => {
-                    crate::state::norm_key(p) == norm
-                }
+                JobKey::Full { path: p, .. }
+                | JobKey::Thumb { path: p, .. }
+                | JobKey::FitPrefetch { path: p, .. } => crate::state::norm_key(p) == norm,
             })
             .cloned()
             .collect();
@@ -363,11 +308,13 @@ impl PoolState {
     fn finish_job(&mut self, job: &Job) -> bool {
         if job.key.is_full() {
             self.full_running = self.full_running.saturating_sub(1);
-            if job.prefetch {
-                self.prefetch_running = self.prefetch_running.saturating_sub(1);
-            }
+        } else if job.key.is_fit_prefetch() {
+            self.fit_prefetch_running = self.fit_prefetch_running.saturating_sub(1);
         } else {
             self.bg_running = self.bg_running.saturating_sub(1);
+        }
+        if job.prefetch {
+            self.prefetch_running = self.prefetch_running.saturating_sub(1);
         }
         self.cancelled_stamps.remove(&job.stamp);
         self.pending.get(&job.key) == Some(&job.stamp)
@@ -445,11 +392,26 @@ impl DecodePool {
     }
 
     pub fn submit_prefetch(&mut self, key: JobKey) {
+        if key.is_fit_prefetch() {
+            self.submit_inner(key, 1, true);
+            return;
+        }
         let (lock, _) = &*self.queue;
         if lock.lock().unwrap().has_prefetch() {
             return;
         }
         self.submit_inner(key, 1, true);
+    }
+
+    pub fn retain_fit_prefetch(&self, keep: impl Fn(&Path, usize) -> bool) {
+        self.queue
+            .0
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .retain_jobs(|key| match key {
+                JobKey::FitPrefetch { path, page } => keep(path, *page),
+                _ => true,
+            });
     }
 
     fn submit_inner(&mut self, key: JobKey, priority: u8, prefetch: bool) {
@@ -576,7 +538,9 @@ impl Drop for DecodePool {
 
 fn job_path(key: &JobKey) -> &Path {
     match key {
-        JobKey::Full { path, .. } | JobKey::Thumb { path, .. } => path.as_path(),
+        JobKey::Full { path, .. }
+        | JobKey::Thumb { path, .. }
+        | JobKey::FitPrefetch { path, .. } => path.as_path(),
     }
 }
 
@@ -610,6 +574,7 @@ fn decode_loop(queue: &(Mutex<PoolState>, Condvar), tx: &mpsc::Sender<(u64, JobO
             if job.prefetch {
                 return true;
             }
+            let color_image = Some(color_image_from_decoded(&decoded));
             if tx
                 .send((
                     job.stamp,
@@ -617,7 +582,7 @@ fn decode_loop(queue: &(Mutex<PoolState>, Condvar), tx: &mpsc::Sender<(u64, JobO
                         key: job.key.clone(),
                         result: Ok(decoded),
                         provisional: true,
-                        color_image: None,
+                        color_image,
                         drag_preview: None,
                         prefetch: job.prefetch,
                         source_stamp: None,
@@ -637,13 +602,11 @@ fn decode_loop(queue: &(Mutex<PoolState>, Condvar), tx: &mpsc::Sender<(u64, JobO
             }
             true
         };
-        let mut fresh_full_render = false;
         let decoded = run_catching_panic(|| {
             run_job(
                 &job.key,
                 &is_wanted,
                 &mut send_preview,
-                &mut fresh_full_render,
                 job.prefetch,
                 job_source_stamp,
             )
@@ -667,20 +630,12 @@ fn decode_loop(queue: &(Mutex<PoolState>, Condvar), tx: &mpsc::Sender<(u64, JobO
         let mut send_failed = false;
         if finish_outcome.is_some() {
             let mut result = decoded;
-            if fresh_full_render
-                && let JobKey::Full { path, page, .. } = &job.key
-                && let Ok(d) = &result
-                && matches!(
-                    d.kind,
-                    decode::FileKind::Raster | decode::FileKind::Pdf | decode::FileKind::AiPdf
-                )
-            {
-                enqueue_render_cache_store(path, *page, d, job_source_stamp);
-            }
-            let color_image = result.as_ref().ok().map(|decoded| {
-                let size = [decoded.rgba.width() as usize, decoded.rgba.height() as usize];
-                egui::ColorImage::from_rgba_unmultiplied(size, decoded.rgba.as_raw())
-            });
+            let is_fit_prefetch = job.key.is_fit_prefetch();
+            let color_image = if is_fit_prefetch {
+                None
+            } else {
+                result.as_ref().ok().map(color_image_from_decoded)
+            };
             let drag_preview = if job.key.is_full() && !job.prefetch {
                 result
                     .as_ref()
@@ -728,6 +683,11 @@ fn decode_loop(queue: &(Mutex<PoolState>, Condvar), tx: &mpsc::Sender<(u64, JobO
             }
         }
     }
+}
+
+fn color_image_from_decoded(decoded: &DecodedImage) -> egui::ColorImage {
+    let size = [decoded.rgba.width() as usize, decoded.rgba.height() as usize];
+    egui::ColorImage::from_rgba_unmultiplied(size, decoded.rgba.as_raw())
 }
 
 pub(crate) fn decode_wic_thumb(
@@ -789,15 +749,66 @@ fn decode_wic_png_full_cancellable(
     Some(Ok(decoded))
 }
 
+fn decode_fit_prefetch(
+    path: &Path,
+    page: usize,
+    is_wanted: &dyn Fn() -> bool,
+) -> Result<DecodedImage, String> {
+    let cancelled = || !is_wanted();
+    if cancelled() {
+        return Err("已取消当前图片的解码".into());
+    }
+    let kind = decode::detect_kind(path);
+    let pdf_like = matches!(kind, decode::FileKind::Pdf | decode::FileKind::AiPdf);
+    let bs = if pdf_like {
+        crate::view_engine::pdf_page_pts(path)
+            .map(|(w, h)| 2200.0f32 / w.max(h).max(1.0))
+            .unwrap_or(96.0 / 72.0)
+    } else {
+        1.0
+    };
+    let pw_holder = decode::get_pdf_password(path);
+    let mut dec = crate::region_decoder::RegionDecoder::open(path, page, bs, pw_holder.as_deref())?;
+    let (lw, lh) = dec.logical_size();
+    let edge = PREFETCH_FIT_EDGE.min(lw.max(lh).max(1));
+    let (mut img, _) = dec.decode_fit_cancellable(edge, &cancelled)?;
+    if cancelled() {
+        return Err("已取消当前图片的解码".into());
+    }
+    if !dec.cmyk_handled_by_wic
+        && let Some(icc) = &dec.icc_profile
+    {
+        crate::color_mgmt::rgb_profile_to_srgba(&mut img, icc);
+    }
+    let page_count = if kind.supports_pages() {
+        dec.page_count().max(1)
+    } else {
+        1
+    };
+    Ok(DecodedImage {
+        rgba: Arc::new(img),
+        meta: decode::FileMeta {
+            width: lw,
+            height: lh,
+            page_count,
+            ..Default::default()
+        },
+        kind,
+        gif_frames: Vec::new(),
+    })
+}
+
 fn run_job(
     key: &JobKey,
     is_wanted: impl Fn() -> bool,
     mut send_preview: impl FnMut(DecodedImage) -> bool,
-    fresh_full_render: &mut bool,
     prefetch: bool,
     source_stamp: Option<FileStamp>,
 ) -> Result<DecodedImage, String> {
     match key {
+        JobKey::FitPrefetch { path, page } => {
+            decode_fit_prefetch(path, *page, &is_wanted)
+        }
         JobKey::Thumb { path, page } => {
             if let Some(cached) = source_stamp.and_then(|st| {
                 crate::thumb_cache::load_with_dimensions_for_stamp(path, *page, decode::THUMB_EDGE, st)
@@ -894,18 +905,6 @@ fn run_job(
                 kind,
                 crate::decode::FileKind::Pdf | crate::decode::FileKind::AiPdf
             );
-            let is_webp_raster = kind == decode::FileKind::Raster
-                && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("webp"));
-            let cacheable = is_full_render_cacheable(path) && !is_webp_raster;
-            if cacheable
-                && source_stamp.is_some()
-                && file_stamp(path) == source_stamp
-                && let Some(st) = source_stamp
-                && let Some(cached) = crate::render_cache::load_for_stamp(path, *page, 3200, kind, st)
-            {
-                crate::perf::mark("full-cache-hit", path, full_started);
-                return Ok(cached);
-            }
             if !is_wanted() {
                 return Err("已取消当前图片的解码".into());
             }
@@ -970,9 +969,6 @@ fn run_job(
                     return Err("已取消当前图片的解码".into());
                 }
                 res = decode::decode_any_cancellable(path, *page, true, &is_wanted);
-            }
-            if res.is_ok() && cacheable {
-                *fresh_full_render = true;
             }
             res
         }
@@ -1151,6 +1147,67 @@ mod tests {
         let current = full_job("a.png", 11);
         assert!(state.finish_job(&current));
         assert_eq!(state.pending.get(&old.key), Some(&11));
+    }
+
+    #[test]
+    fn fit_prefetch_uses_dedicated_slot_without_consuming_thumb_or_full_budget() {
+        let mut state = PoolState::default();
+        let fit_a = Job {
+            key: JobKey::FitPrefetch {
+                path: PathBuf::from("next-a.jpg"),
+                page: 0,
+            },
+            priority: 1,
+            stamp: 1,
+            prefetch: true,
+        };
+        let fit_b = Job {
+            key: JobKey::FitPrefetch {
+                path: PathBuf::from("prev-b.jpg"),
+                page: 0,
+            },
+            priority: 1,
+            stamp: 2,
+            prefetch: true,
+        };
+        for job in [
+            fit_a.clone(),
+            fit_b.clone(),
+            full_job("cur.png", 3),
+            thumb_job("t0", 2, 4),
+            thumb_job("t1", 2, 5),
+            thumb_job("t2", 2, 6),
+            thumb_job("t3", 2, 7),
+        ] {
+            state.pending.insert(job.key.clone(), job.stamp);
+            state.insert_job(job);
+        }
+
+        let c = state.next_job().unwrap();
+        assert!(c.key.is_full(), "当前图 Full 必须优先于 fit 预读派发");
+        assert_eq!(state.full_running, 1);
+        assert_eq!(state.fit_prefetch_running, 0);
+        for _ in 0..3 {
+            let t = state.next_job().unwrap();
+            assert!(matches!(t.key, JobKey::Thumb { .. }));
+        }
+        assert_eq!(state.bg_running, 3);
+        let f = state.next_job().unwrap();
+        assert!(f.key.is_fit_prefetch(), "fit 预读拥有独立并发额度，不被缩略图满载阻塞");
+        assert_eq!(state.fit_prefetch_running, 1);
+        assert_eq!(state.bg_running, 3, "fit 预读不占普通后台缩略图并发槽");
+        assert!(state.next_job().is_none(), "fit 预读并发上限为 1");
+
+        assert!(state.finish_job(&c));
+        assert!(state.finish_job(&f));
+        assert_eq!(state.fit_prefetch_running, 0);
+        assert_eq!(state.prefetch_running, 0);
+        let f2 = state.next_job().unwrap();
+        assert!(f2.key.is_fit_prefetch());
+        state.retain_jobs(|key| !matches!(key, JobKey::FitPrefetch { .. }));
+        assert!(!state.is_wanted(&f2.key, f2.stamp));
+        assert!(!state.finish_job(&f2));
+        assert_eq!(state.fit_prefetch_running, 0);
     }
 
     #[test]

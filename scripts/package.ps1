@@ -8,12 +8,11 @@
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package.ps1
 #
-# The package contains everything needed for in-app preview of PSD / PSB / AI / PDF / EPS
-# and Windows Explorer thumbnails for PSD / PSB / AI / PDF / EPS / SVG / TIFF:
+# The package contains everything needed for in-app preview of PSD / PSB / PDF / modern AI
+# and Windows Explorer thumbnails (legacy AI / EPS preview uses Ghostscript downloaded on demand in the app):
 #   kakaview.exe                program (PSD/PSB decoder is compiled in)
 #   assets\pdfium.dll           PDF / modern AI (downloaded from official upstream if missing)
 #   assets\kakaview_thumb.dll   Explorer thumbnail COM provider (PSD / PSB / AI / PDF / EPS / SVG / TIFF)
-#   assets\gs\                  Ghostscript portable (legacy AI / EPS; downloaded if missing)
 #   install / uninstall     double-click helpers (call kakaview.exe --install / --uninstall)
 #   usage notes
 $ErrorActionPreference = 'Stop'
@@ -37,44 +36,6 @@ function Invoke-DownloadFile {
   Move-Item -LiteralPath $tmp -Destination $OutFile -Force
 }
 
-function Get-SevenZipExe {
-  param([string]$ToolsDir)
-  $candidates = @(
-    (Join-Path $ToolsDir '7z-full\7z.exe'),
-    "${env:ProgramFiles}\7-Zip\7z.exe",
-    "${env:ProgramFiles(x86)}\7-Zip\7z.exe",
-    (Join-Path $env:USERPROFILE 'scoop\apps\7zip\current\7z.exe')
-  )
-  foreach ($c in $candidates) {
-    if ($c -and (Test-Path -LiteralPath $c -PathType Leaf)) { return $c }
-  }
-  $cmd = Get-Command '7z.exe' -ErrorAction SilentlyContinue
-  if ($cmd) { return $cmd.Source }
-
-  Write-Output '7-Zip not found locally; fetching official 7-Zip for unpacking Ghostscript...'
-  $sevenZr = Join-Path $ToolsDir '7zr.exe'
-  if (-not (Test-Path -LiteralPath $sevenZr)) {
-    Invoke-DownloadFile -Url 'https://github.com/ip7z/7zip/releases/download/26.06/7zr.exe' -OutFile $sevenZr
-  }
-  $instExe = Join-Path $ToolsDir '7z2606-x64.exe'
-  if (-not (Test-Path -LiteralPath $instExe)) {
-    Invoke-DownloadFile -Url 'https://github.com/ip7z/7zip/releases/download/26.06/7z2606-x64.exe' -OutFile $instExe
-  }
-  $fullDir = Join-Path $ToolsDir '7z-full'
-  if (Test-Path -LiteralPath $fullDir) { Remove-Item -LiteralPath $fullDir -Recurse -Force }
-  New-Item -ItemType Directory -Force -Path $fullDir | Out-Null
-  Push-Location $fullDir
-  try {
-    & $sevenZr x -y $instExe | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "7zr extraction failed (exit $LASTEXITCODE)" }
-  } finally {
-    Pop-Location
-  }
-  $resolved = Join-Path $fullDir '7z.exe'
-  if (-not (Test-Path -LiteralPath $resolved)) { throw 'failed to prepare 7-Zip' }
-  return $resolved
-}
-
 function Resolve-RuntimeDependencies {
   param([string]$RootDir)
   $depsRoot = Join-Path $RootDir 'dist\.deps'
@@ -94,45 +55,6 @@ function Resolve-RuntimeDependencies {
       if ($LASTEXITCODE -ne 0) { throw "tar failed to extract pdfium archive (exit $LASTEXITCODE)" }
     }
     if (-not (Test-Path -LiteralPath $script:PdfiumDllSrc)) { throw 'pdfium.dll not found after download' }
-  }
-
-  $script:GsDirSrc = Join-Path $RootDir 'assets\gs'
-  if (-not (Test-Path -LiteralPath (Join-Path $script:GsDirSrc 'bin\gswin64c.exe'))) {
-    $script:GsDirSrc = Join-Path $depsRoot 'gs'
-    if (-not (Test-Path -LiteralPath (Join-Path $script:GsDirSrc 'bin\gswin64c.exe'))) {
-      Write-Output 'Ghostscript not in assets\, downloading official Ghostscript 10.08.1...'
-      $toolsDir = Join-Path $depsRoot 'tools'
-      $sevenZip = Get-SevenZipExe -ToolsDir $toolsDir
-      $gsSetup = Join-Path $depsRoot 'gs10081w64.exe'
-      if (-not (Test-Path -LiteralPath $gsSetup)) {
-        Invoke-DownloadFile -Url 'https://github.com/ArtifexSoftware/ghostpdl-downloads/releases/download/gs10081/gs10081w64.exe' -OutFile $gsSetup
-      }
-      $gsRaw = Join-Path $depsRoot 'gs-extract'
-      if (Test-Path -LiteralPath $gsRaw) { Remove-Item -LiteralPath $gsRaw -Recurse -Force }
-      & $sevenZip x -y "-o$gsRaw" $gsSetup | Out-Null
-      if ($LASTEXITCODE -ne 0) { throw "7z failed to extract Ghostscript installer (exit $LASTEXITCODE)" }
-
-      if (Test-Path -LiteralPath $script:GsDirSrc) { Remove-Item -LiteralPath $script:GsDirSrc -Recurse -Force }
-      New-Item -ItemType Directory -Force -Path $script:GsDirSrc | Out-Null
-      foreach ($sub in @('bin', 'Resource', 'lib', 'iccprofiles')) {
-        $srcSub = Join-Path $gsRaw $sub
-        if (Test-Path -LiteralPath $srcSub) {
-          Copy-Item -LiteralPath $srcSub -Destination (Join-Path $script:GsDirSrc $sub) -Recurse
-        }
-      }
-      $gsCopying = Join-Path $gsRaw 'doc\COPYING'
-      if (Test-Path -LiteralPath $gsCopying) {
-        Copy-Item -LiteralPath $gsCopying -Destination (Join-Path $script:GsDirSrc 'COPYING.txt')
-      }
-      if (-not (Test-Path -LiteralPath (Join-Path $script:GsDirSrc 'COPYING.txt'))) {
-        $trackedCopying = Join-Path $RootDir 'assets\gs\COPYING.txt'
-        if (Test-Path -LiteralPath $trackedCopying) { Copy-Item -LiteralPath $trackedCopying -Destination (Join-Path $script:GsDirSrc 'COPYING.txt') }
-      }
-      Remove-Item -LiteralPath $gsRaw -Recurse -Force -ErrorAction SilentlyContinue
-    }
-    if (-not (Test-Path -LiteralPath (Join-Path $script:GsDirSrc 'bin\gswin64c.exe'))) {
-      throw "Ghostscript not found after download: $script:GsDirSrc"
-    }
   }
 }
 
@@ -326,40 +248,6 @@ try {
   $samplesJson = Join-Path $Root 'assets\samples.json'
   if (Test-Path -LiteralPath $samplesJson) { Copy-Item -LiteralPath $samplesJson (Join-Path $Assets 'samples.json') }
 
-  $StagedGs = Join-Path $Assets 'gs'
-  Copy-Item -LiteralPath $script:GsDirSrc -Destination $StagedGs -Recurse
-
-  # Trim staged Ghostscript only (source assets\gs stays intact):
-  # - DroidSansFallback.ttf is byte-identical to the copy compiled into gsdll64.dll ROM
-  #   (%rom%Resource/CIDFSubst/DroidSansFallback.ttf); removing the on-disk file was verified
-  #   to produce pixel-identical renders for Latin, mapped/unmapped CJK EPS and CJK PDF fallback.
-  # - lib\ entries below are printer drivers, PPD profiles, non-Windows Fontmap variants and
-  #   interactive/printing/conversion utilities unused by -sDEVICE=png16m with -I Resource;lib;iccprofiles.
-  $gsTrimmedBytes = 0L
-  $gsTrimmedFiles = 0
-  $droid = Join-Path $StagedGs 'Resource\CIDFSubst\DroidSansFallback.ttf'
-  if (Test-Path $droid) {
-    $gsTrimmedBytes += (Get-Item $droid).Length
-    $gsTrimmedFiles++
-    Remove-Item $droid -Force
-  }
-  $gsLibDir = Join-Path $StagedGs 'lib'
-  if (Test-Path $gsLibDir) {
-    foreach ($item in Get-ChildItem $gsLibDir -File) {
-      $n = $item.Name
-      $drop = $false
-      if ($n.StartsWith('Fontmap.') -and $n -ne 'Fontmap.GS') { $drop = $true }
-      elseif ($n -match '\.(upp|ppd|rpd|awk|bat|cmd|cat|inf|xbm|xpm|plist|README)$') { $drop = $true }
-      elseif ($n -in @('dvipdf', 'eps2eps', 'ps2pdf', 'ps2pdfwrp', 'ps2pdfxx', 'pdf2dsc', 'ps2epsi')) { $drop = $true }
-      if ($drop) {
-        $gsTrimmedBytes += $item.Length
-        $gsTrimmedFiles++
-        Remove-Item $item.FullName -Force
-      }
-    }
-  }
-  Write-Output ("  trimmed staged Ghostscript: {0} files, {1:N1} MB raw (source assets\gs untouched)" -f $gsTrimmedFiles, ($gsTrimmedBytes / 1MB))
-
   # double-click helpers (ASCII-only content so cmd.exe never mis-decodes them)
   $installBat = Join-Path $Stage 'install-KakaView.bat'
   $uninstallBat = Join-Path $Stage 'uninstall-KakaView.bat'
@@ -401,10 +289,6 @@ try {
     @{ Path = 'assets\pdfium.dll'; Label = 'PDF / AI (pdfium)' },
     @{ Path = 'assets\kakaview_thumb.dll'; Label = 'Explorer thumbnail provider (PSD/PSB/AI/PDF/EPS/SVG/TIFF)' },
     @{ Path = 'assets\LICENSE-PDFium.txt'; Label = 'PDFium license' },
-    @{ Path = 'assets\gs\bin\gswin64c.exe'; Label = 'legacy AI / EPS (Ghostscript)' },
-    @{ Path = 'assets\gs\bin\gsdll64.dll'; Label = 'Ghostscript core dll' },
-    @{ Path = 'assets\gs\Resource\CMap'; Label = 'Ghostscript CJK resources' },
-    @{ Path = 'assets\gs\COPYING.txt'; Label = 'Ghostscript license' },
     @{ Path = 'assets\sample-coast.jpg'; Label = 'sample image coast' },
     @{ Path = 'assets\sample-evening.jpg'; Label = 'sample image evening' },
     @{ Path = 'assets\sample-mist.jpg'; Label = 'sample image mist' },

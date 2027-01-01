@@ -1,26 +1,20 @@
 //! 安装 / 卸载：把当前程序所在目录里的程序本体与预览组件整套复制到目标目录，
 //! 注册文件关联并创建快捷方式。
 //!
-//! KakaView 内部预览组件随包一起复制，所以安装后可在程序内查看 PSD / PSB / AI / PDF / EPS：
+//! KakaView 内部预览组件随包一起复制，所以安装后可在程序内查看 PSD / PSB / PDF / 新版 AI：
 //!   - PSD / PSB：解码器编译在程序里，无外部依赖
 //!   - PDF / 新版 AI：`assets/pdfium.dll`
-//!   - 老版 AI / EPS：`assets/gs/`（Ghostscript 便携版）
+//!   - 老版 AI / EPS：按需下载的 Ghostscript 运行时（存于 `%LOCALAPPDATA%\\KakaView\\runtime\\gs`，
+//!     若源目录自带 `assets/gs/` 也会一并复制并在更新时保留）
 //!
 //! 只复制程序本体与 `assets/` 目录，不会把开发目录里的其它东西带过去。
 
 use std::path::{Path, PathBuf};
 
 /// 相对程序目录的预览组件（缺失时安装报告里会提示，安装仍会继续）。
+/// Ghostscript 属于按需下载组件，不列入必装清单。
 pub const RUNTIME_COMPONENTS: &[(&str, &str)] = &[
     ("assets/pdfium.dll", "PDF / AI 预览（pdfium.dll）"),
-    (
-        "assets/gs/bin/gswin64c.exe",
-        "老版 AI / EPS 预览（Ghostscript）",
-    ),
-    (
-        "assets/gs/bin/gsdll64.dll",
-        "Ghostscript 核心库（AI / EPS 预览）",
-    ),
     (
         "assets/kakaview_thumb.dll",
         "资源管理器缩略图（PSD / PSB / AI / PDF）",
@@ -59,7 +53,7 @@ impl InstallReport {
             ));
         }
         if self.missing.is_empty() {
-            s.push_str("KakaView 内部预览组件：PSD / PSB / AI / PDF / EPS 均可用。\n");
+            s.push_str("KakaView 内置预览组件已就绪；老版 AI / EPS 首次打开时可按需下载预览组件。\n");
         } else {
             s.push_str("缺少以下预览组件，对应格式无法预览：\n");
             for m in &self.missing {
@@ -385,6 +379,18 @@ pub fn uninstall() -> Result<String, String> {
             }
         }
         let _ = std::fs::remove_dir(&assets_dir);
+    }
+
+    if !crate::config::is_isolated_mode()
+        && let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+    {
+        let runtime_root = local.join("KakaView").join("runtime");
+        let gs_dir = runtime_root.join("gs");
+        if gs_dir.is_dir() {
+            remove_owned_tree_files(&gs_dir);
+            let _ = std::fs::remove_dir(&gs_dir);
+            let _ = std::fs::remove_dir(&runtime_root);
+        }
     }
 
     let licenses_dir = dir.join("licenses");
@@ -774,6 +780,23 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn ghostscript_is_optional_and_not_a_required_component() {
+        assert!(RUNTIME_COMPONENTS.iter().all(|(rel, _)| !rel.starts_with("assets/gs")));
+        assert!(RUNTIME_COMPONENTS.iter().any(|(rel, _)| *rel == "assets/pdfium.dll"));
+        assert!(RUNTIME_COMPONENTS.iter().any(|(rel, _)| *rel == "assets/kakaview_thumb.dll"));
+        let report = InstallReport {
+            target: PathBuf::from(r"C:\Apps\KakaView"),
+            installed_exe: PathBuf::from(r"C:\Apps\KakaView\kakaview.exe"),
+            copied_files: 3,
+            missing: Vec::new(),
+            association: Ok(()),
+            shortcuts: Vec::new(),
+            already_installed: false,
+        };
+        assert!(!report.summary().contains("缺少以下预览组件"));
     }
 
     #[test]

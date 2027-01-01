@@ -16,7 +16,7 @@ Windows 上的原生看图与设计文件查看器。基于 Rust + eframe / egui
   - 通过 Windows「设置 → 应用 → 安装的应用」或开始菜单「卸载 KakaView」卸载。
 - **绿色便携包**：下载 `KakaView-<版本>.zip`，完整解压到非系统目录后运行 `kakaview.exe`。
   - 解压目录里的 `install-KakaView.bat` / `uninstall-KakaView.bat` 提供便携模式的安装与卸载。
-  - 请不要只单独拷走 `kakaview.exe`：PDF / AI / EPS 预览依赖同目录下的 `assets` 文件夹。
+  - 请不要只单独拷走 `kakaview.exe`：PDF / 新版 AI 预览依赖同目录下的 `assets\pdfium.dll`，示例图与第三方声明也在 `assets` 文件夹中。
 
 ### 自动更新
 
@@ -25,7 +25,7 @@ Windows 上的原生看图与设计文件查看器。基于 Rust + eframe / egui
 - **安装版**：沿用当前安装目录静默覆盖更新。
 - **绿色便携包**：直接解压在哪就原地更新到哪（若目录需要管理员写权限，安装器会弹出一次系统授权提示；若同一台电脑已经在别处装过安装版，则会更新已有的安装版目录）。
 - **旧版本升级到 1.0.4**：1.0.3 及更早版本的更新器在中文路径下重新打开软件时可能弹出一次「找不到文件」的报错，这是旧版自身的问题；点击「确定」关掉报错，再手动双击桌面图标打开即可，打开后已是新版本，之后再升级就不会再出现。
-- **升级到 1.0.5**：去掉了图层浏览，修复了多格式混排文件夹快速切图卡死与内存暴涨的问题，新增了按格式选择打开方式（「…」→「文件关联与打开方式」）。已在用 1.0.4 的用户直接点「检查更新」即可一键升级。
+- **升级到 1.0.6**：大幅瘦身提速（安装包减半、Ghostscript 改为按需下载）、修复切图白屏闪烁、原像素缓存改为放大时才加载并按内存比例 LRU 淘汰、解决看图时图片被外部软件覆盖保存提示占用的问题。已在用旧版的用户直接点「检查更新」即可一键升级（若软件提示升级前需要关闭程序属正常现象，安装器会自动完成并重新打开）。
 
 ## 支持的格式
 
@@ -34,9 +34,9 @@ Windows 上的原生看图与设计文件查看器。基于 Rust + eframe / egui
 | JPG / PNG / GIF（含动图）/ BMP / WebP（含动图）/ TIFF（含多页）/ ICO / SVG / TGA / QOI / HDR / EXR / DDS / PNM 等 | 程序内置解码 |
 | PSD / PSB | 内置解码，合并图流式行读取与分块高清预览；未保存合并图的文件直接秒开内嵌预览（按 `P` 可在 Photoshop 打开原图） |
 | PDF / 新版 AI | 内置 `pdfium.dll` 多页瓦片渲染，支持加密 PDF 密码输入、放大高清重渲染 |
-| 老版 AI / EPS | 内置便携版 Ghostscript 渲染 |
+| 老版 AI / EPS | 首次打开时如未安装预览组件，界面会提示一键点击「下载预览组件」：后台从 Artifex 官方发布地址（及 GitHub 官方 7-Zip）下载并自动校验 SHA-256，安装到用户目录 `%LOCALAPPDATA%\KakaView\runtime\gs`，无需管理员权限、无需重启软件。默认安装包 / 便携包不再内置 Ghostscript（安装包约 14 MB，便携压缩包约 17 MB，解压后约 37 MB） |
 | 相机 RAW（CR2/CR3/NEF/ARW/DNG 等）、HEIC / HEIF / AVIF | 依赖 Windows 系统已安装的 WIC 解码扩展（可从微软商店安装 Raw Image Extension、HEIF Image Extensions、AV1 Video Extension） |
-| 资源管理器缩略图 | 支持 PSD / PSB / AI / PDF / EPS / SVG / TIFF（缩略图左下角带格式角标以区分格式，Windows 文件流与文件路径两种加载方式均生效；由独立组件 `kakaview_thumb.dll` 提供，需管理员权限注册到系统） |
+| 资源管理器缩略图 | 支持 PSD / PSB / AI / PDF / EPS / SVG / TIFF（缩略图左下角带格式角标以区分格式，Windows 文件流与文件路径两种加载方式均生效；由独立组件 `kakaview_thumb.dll` 提供，需管理员权限注册到系统；其中 EPS / 老版 AI 缩略图在安装 Ghostscript 预览组件后显示） |
 
 ## 常用快捷键
 
@@ -103,9 +103,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package-installer.ps
 ```
 
 打包脚本会自动处理第三方运行时依赖：
-- 如果 `assets\pdfium.dll` 或 `assets\gs\` 不存在，脚本会自动从官方发布页下载 PDFium（`bblanchon/pdfium-binaries`）和 Ghostscript 10.08.1，解压缓存在 `dist\.deps\`（不进 Git），不会修改 `assets\` 目录内容。
-- 如果系统未安装 7-Zip，脚本会自动下载官方 7-Zip（`ip7z/7zip`）到 `dist\.deps\tools\` 用于解包 Ghostscript 安装程序。
-- 打包时会嵌入应用图标、版本信息和 DPI 清单，并裁剪暂存区中的 Ghostscript 非必要文件、核对所有许可证文件与第三方声明。
+- 如果 `assets\pdfium.dll` 不存在，脚本会自动从官方发布页（`bblanchon/pdfium-binaries`）下载 PDFium，解压缓存在 `dist\.deps\`（不进 Git，使用系统自带 `tar.exe` 解包），不会修改 `assets\` 目录内容。
+- Ghostscript 不再随安装包 / 便携包分发，打包也不需要 7-Zip，即使本机没有 `assets\gs` 也能正常打包；老版 AI / EPS 预览组件由用户在软件内按需下载。打包安装程序唯一需要的额外工具仍是 Inno Setup 6。
+- 打包时会嵌入应用图标、版本信息和 DPI 清单，并核对所有许可证文件与第三方声明。
 
 ## 测试
 
@@ -144,4 +144,4 @@ python -X utf8 qa-shots/verify_mixed_rapid.py
 ## 开源许可与第三方组件
 
 - KakaView 自有源码采用 [MIT License](LICENSE) 开源。
-- 第三方组件许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)：其中 Ghostscript 采用 **GNU AGPLv3**（作为独立子进程调用，其许可条款独立于 KakaView 的 MIT 许可）；PDFium 采用 BSD-3-Clause；Inter 与 Noto Sans SC 字体采用 SIL OFL 1.1；Lucide 图标采用 ISC 许可。
+- 第三方组件许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)：其中 Ghostscript 为可选按需下载组件，采用 **GNU AGPLv3**（作为独立子进程调用，其许可条款独立于 KakaView 的 MIT 许可）；PDFium 采用 BSD-3-Clause；Inter 与 Noto Sans SC 字体采用 SIL OFL 1.1；Lucide 图标采用 ISC 许可。

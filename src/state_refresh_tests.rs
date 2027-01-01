@@ -25,9 +25,18 @@ fn presented_dims(st: &ViewerState, path: &Path) -> Option<(u32, u32)> {
     Some((v.meta.width, v.meta.height))
 }
 
-/// 读取 PNG 引擎实际使用的像素仓库中的像素颜色，证明主画面像素来自新文件。
+/// 显式启动（或复用）该 PNG 的原像素仓库并读取像素颜色，证明像素来自新文件。
+/// 仓库本身按需惰性填充：引擎 open 不自动填充，放大触发或此处显式 get_or_start 才填充。
 fn png_store_rgb(path: &Path) -> Option<[u8; 3]> {
-    let store = crate::pixel_store::lookup(path, 0)?;
+    let (lw, lh) = st_engine_probe_dims(path);
+    let store = crate::pixel_store::get_or_start(
+        path,
+        0,
+        FileKind::Raster,
+        lw,
+        lh,
+        std::sync::Arc::new(|| {}),
+    )?;
     if !store.is_complete() || store.is_failed() {
         return None;
     }
@@ -36,6 +45,49 @@ fn png_store_rgb(path: &Path) -> Option<[u8; 3]> {
         return None;
     }
     Some([buf[0], buf[1], buf[2]])
+}
+
+fn st_engine_probe_dims(path: &Path) -> (u32, u32) {
+    image::ImageReader::open(path)
+        .ok()
+        .and_then(|r| r.with_guessed_format().ok())
+        .and_then(|r| r.into_dimensions().ok())
+        .unwrap_or((0, 0))
+}
+
+#[test]
+fn engine_open_does_not_start_pixel_store_fill_until_zoomed() {
+    let (_t, paths) = make_media(&[("lazy.png", 96, 64)]);
+    let path = &paths[0];
+    crate::pixel_store::release_path(path);
+    let ctx = egui::Context::default();
+    let mut engine = crate::view_engine::ViewEngine::new();
+    engine.open(&ctx, path, 0, FileKind::Raster, None);
+    assert_eq!(engine.logical_size(), Some((96, 64)));
+    assert!(
+        crate::pixel_store::lookup(path, 0).is_none(),
+        "fit-to-window open must not start a PixelStore fill"
+    );
+    assert_eq!(engine.debug_store_progress(), (0, 0, false));
+    assert!(!engine.has_pending_tile_work());
+
+    let (lw, lh) = st_engine_probe_dims(path);
+    let store = crate::pixel_store::get_or_start(
+        path,
+        0,
+        FileKind::Raster,
+        lw,
+        lh,
+        std::sync::Arc::new(|| {}),
+    )
+    .expect("explicit zoom-time request creates store");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !store.is_complete() && !store.is_failed() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(store.is_complete() && !store.is_failed());
+    assert!(!engine.has_work_in_progress());
+    crate::pixel_store::release_path(path);
 }
 
 /// GIF 画面首帧颜色（`drain_results` 安装的 gif_frames）。

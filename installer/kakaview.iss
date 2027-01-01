@@ -492,6 +492,9 @@ begin
   end
   else if CurUninstallStep = usPostUninstall then
   begin
+    { 按需下载的 Ghostscript 位于用户目录，无论是否保留个人设置都清理（仅删 runtime\gs 子目录） }
+    DelTree(ExpandConstant('{localappdata}\KakaView\runtime\gs'), True, True, True);
+    RemoveDir(ExpandConstant('{localappdata}\KakaView\runtime'));
     if UninstallSilent() then
       Exit;
     AppDir := ExpandConstant('{app}');

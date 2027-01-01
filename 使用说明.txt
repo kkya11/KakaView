@@ -8,13 +8,14 @@ https://github.com/kkya11/KakaView
 --------------
 - 常见图片：JPG、PNG、GIF（含动图）、BMP、WebP（含动图）、TIFF（含多页）、ICO、TGA、HDR、EXR、QOI、DDS、PNM、SVG
 - 设计文件：PSD / PSB（内置解码合并图流式预览，未保存合并图的文件显示内嵌预览）、PDF（支持加密 PDF 密码输入）、AI、EPS
-  · 新版 AI / PDF 由内置 pdfium.dll 渲染；老版 AI / EPS 由内置便携 Ghostscript 渲染
+  · 新版 AI / PDF 由内置 pdfium.dll 渲染；老版 AI / EPS 首次打开时如未安装预览组件，点击界面上的「下载预览组件」即可自动下载并校验安装 Ghostscript（安装到 %LOCALAPPDATA%\KakaView\runtime\gs，无需管理员权限，装完即可预览无需重启软件）
 - 相机 RAW 与 HEIC / AVIF：CR2、CR3、NEF、NRW、ARW、DNG、ORF、RW2、RAF、PEF、SRW、HEIC、HEIF、AVIF
   （依赖 Windows 系统的 WIC 解码扩展；如系统未装，请在微软商店免费安装 Raw Image Extension、HEIF Image Extensions，部分 AVIF 需要 AV1 Video Extension）
 
-重要提示：请不要只单独拷走 kakaview.exe！PDF、AI、EPS 预览依赖同目录下的 assets 文件夹，
+重要提示：请不要只单独拷走 kakaview.exe！PDF / 新版 AI 预览依赖同目录下的 assets\pdfium.dll，
 请通过安装程序安装，或保持整个文件夹一起移动。
-安装后，Windows 资源管理器也能直接为 PSD / PSB / AI / PDF / EPS / SVG / TIFF 显示内容缩略图（无需先打开 KakaView，缩略图左下角带格式角标方便区分）。
+默认安装包 / 便携包不再内置 Ghostscript（安装包约 14 MB，便携压缩包约 17 MB，解压后约 37 MB）。
+安装后，Windows 资源管理器也能直接为 PSD / PSB / AI / PDF / EPS / SVG / TIFF 显示内容缩略图（无需先打开 KakaView，缩略图左下角带格式角标方便区分；其中 EPS / 老版 AI 缩略图在按提示安装 Ghostscript 预览组件后显示）。
 （缩略图处理器写入系统级注册表，需要管理员授权；安装程序可自动完成，也可在 设置 → 系统集成 里随时启用或关闭。）
 
 二、安装、更新与卸载
@@ -36,8 +37,8 @@ https://github.com/kkya11/KakaView
 
 3. 卸载：
    安装版：打开 Windows「设置 → 应用 → 安装的应用」找到 KakaView 点击卸载；或从开始菜单文件夹选择卸载。
-   卸载时会询问是否一并删除个人配置（收藏、标签、最近打开记录）与缩略图缓存，由你自由选择。
-   绿色便携版：运行解压目录中的 uninstall-KakaView.bat，或直接删除整个解压目录。
+   卸载时会清理按需下载的 Ghostscript 预览组件（%LOCALAPPDATA%\KakaView\runtime\gs），并询问是否一并删除个人配置（收藏、标签、最近打开记录）与缩略图缓存，由你自由选择。
+   绿色便携版：运行解压目录中的 uninstall-KakaView.bat，或直接删除整个解压目录（按需下载的组件位于 %LOCALAPPDATA%\KakaView\runtime\gs，可手动删除）。
 
 三、常用快捷键
 --------------
@@ -84,5 +85,5 @@ F1 或 / 或 ?     打开软件内完整快捷键帮助
 发现问题或有功能建议，欢迎到 GitHub Issues 反馈：
 https://github.com/kkya11/KakaView/issues
 
-本软件使用开源第三方组件：PDFium、Ghostscript（AGPLv3，独立进程调用）、Noto Sans SC 与 Inter 字体、Lucide 图标等。
-完整声明见安装目录下的 THIRD_PARTY_NOTICES.md 以及 licenses\ 和 assets\ 目录内的许可证文本。
+本软件使用开源第三方组件：PDFium、Ghostscript（AGPLv3，独立进程调用，按需下载安装）、Noto Sans SC 与 Inter 字体、Lucide 图标等。
+完整声明见安装目录下的 THIRD_PARTY_NOTICES.md 以及 licenses\ 和 assets\ 目录内的许可证文本（Ghostscript 许可证全文在其运行时目录的 COPYING.txt 中）。

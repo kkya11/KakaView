@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use kakaview_core::icons::{self, Icon};
-use kakaview_core::state::{ThumbKey, ThumbStripMode};
+use kakaview_core::state::ThumbStripMode;
 use kakaview_core::{platform, theme, widgets};
 
 use eframe::egui::{
@@ -147,49 +147,44 @@ fn close_button(
 }
 
 fn ellipsize_middle(painter: &egui::Painter, text: &str, font: FontId, max_w: f32) -> String {
-    let text_w = |s: &str| {
-        painter
-            .layout_no_wrap(s.to_owned(), font.clone(), Color32::PLACEHOLDER)
-            .size()
-            .x
-    };
-    if text_w(text) <= max_w {
+    let full = painter.layout_no_wrap(text.to_owned(), font.clone(), Color32::PLACEHOLDER);
+    if full.size().x <= max_w {
         return text.to_owned();
     }
-    let chars: Vec<char> = text.chars().collect();
-    let len = chars.len();
+    let char_offsets: Vec<usize> = text
+        .char_indices()
+        .map(|(i, _)| i)
+        .chain(std::iter::once(text.len()))
+        .collect();
+    let len = char_offsets.len() - 1;
     if len <= 6 || max_w < 28.0 {
         return super::ellipsize_text(painter, text, font, max_w);
     }
     let head_budget = (len * 55 / 100).max(1);
     let tail_budget = (len * 35 / 100).max(1).min(len.saturating_sub(2));
     let (mut head, mut tail) = (head_budget.min(len - 2), tail_budget);
-    while head + tail >= 2
-        && text_w(&format!(
-            "{}…{}",
-            chars[..head].iter().collect::<String>(),
-            chars[len - tail..].iter().collect::<String>()
-        )) > max_w
-    {
+    let mut candidate = String::with_capacity(text.len() + 3);
+    let measure = |candidate: &mut String, h: usize, t: usize| -> f32 {
+        candidate.clear();
+        candidate.push_str(&text[..char_offsets[h]]);
+        candidate.push('…');
+        candidate.push_str(&text[char_offsets[len - t]..]);
+        painter
+            .layout_no_wrap(candidate.clone(), font.clone(), Color32::PLACEHOLDER)
+            .size()
+            .x
+    };
+    while head + tail >= 2 && measure(&mut candidate, head, tail) > max_w {
         if head > tail {
             head -= 1;
         } else {
             tail -= 1;
         }
     }
-    while head > 0
-        && text_w(&format!(
-            "{}…{}",
-            chars[..head].iter().collect::<String>(),
-            chars[len - tail..].iter().collect::<String>()
-        )) > max_w
-    {
+    while head > 0 && measure(&mut candidate, head, tail) > max_w {
         head -= 1;
     }
-    let head_str: String = chars[..head].iter().collect();
-    let tail_str: String = chars[len - tail..].iter().collect();
-    let candidate = format!("{head_str}…{tail_str}");
-    if text_w(&candidate) <= max_w {
+    if measure(&mut candidate, head, tail) <= max_w {
         candidate
     } else {
         super::ellipsize_text(painter, text, font, max_w)
@@ -984,8 +979,7 @@ impl super::KakaViewApp {
                                     let Some(path) = self.st.files.get(idx).cloned() else {
                                         continue;
                                     };
-                                    let failed = self.st.thumb_failed(&path, 0);
-                                    let tex = self.st.thumb_for_path(&path).cloned();
+                                    let (tex, failed) = self.st.thumb_snapshot_for_path(&path);
                                     if prefetch {
                                         if tex.is_some() {
                                             self.st.touch_thumb(&path, 0);
@@ -1392,15 +1386,7 @@ impl super::KakaViewApp {
                                             vec2(ui.available_width(), ROW_H),
                                             Sense::hover(),
                                         );
-                                        let tex = self
-                                            .st
-                                            .thumb_textures
-                                            .get(&ThumbKey {
-                                                path: path.clone(),
-                                                page,
-                                            })
-                                            .and_then(|x| x.as_ref())
-                                            .cloned();
+                                        let tex = self.st.thumb_for_page(&path, page);
                                         if thumb_in_prefetch_range(ui, row) {
                                             if tex.is_some() {
                                                 self.st.touch_thumb(&path, page);
@@ -1521,15 +1507,7 @@ impl super::KakaViewApp {
         } else {
             format!(".{cur_ext}")
         };
-        let mut exts: Vec<String> = self
-            .st
-            .all_files
-            .iter()
-            .filter_map(|p| p.extension().map(|e| e.to_string_lossy().to_lowercase()))
-            .collect();
-        exts.sort();
-        exts.dedup();
-        let all_tags = self.st.config.all_tags();
+        let (exts, all_tags) = self.st.thumb_filter_options();
         let has_tags = !all_tags.is_empty();
         let show_clear = self.st.is_browse_filtered();
         let reserve = 64.0
@@ -2067,7 +2045,7 @@ impl super::KakaViewApp {
                                         .filter(|t| t != &tag_to_remove)
                                         .collect();
                                     self.st.config.set_tags(&path, remaining);
-                                    self.st.save_config_async();
+                                        self.st.save_config_async();
                                 }
                             }
                             if adding_this {
@@ -2118,7 +2096,7 @@ impl super::KakaViewApp {
                                         let mut next_tags = self.st.config.tags_for(&path);
                                         next_tags.push(trimmed.to_string());
                                         self.st.config.set_tags(&path, next_tags);
-                                        self.st.save_config_async();
+                                                self.st.save_config_async();
                                     }
                                     draft.clear();
                                     edit.request_focus();
@@ -2643,6 +2621,8 @@ mod tests {
             cursor_hidden_by_app: false,
             update: kakaview_core::updater::UpdateUi::new(),
             update_notified: false,
+            gs_install_pending: false,
+            gs_install_seen_progress: false,
             qa: None,
         };
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));

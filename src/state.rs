@@ -55,8 +55,24 @@ fn view_is_svg(view: Option<&CurrentImage>, key: &ImageKey) -> bool {
 }
 
 struct PendingImage {
+    key: ImageKey,
     texture: TextureHandle,
+    meta: crate::decode::FileMeta,
+    kind: FileKind,
     corners: [Pos2; 4],
+}
+
+struct PrefetchedFit {
+    key: ImageKey,
+    stamp: Option<FileStamp>,
+    rgba: Arc<image::RgbaImage>,
+}
+
+struct ThumbFilterCache {
+    exts_dirty: bool,
+    exts: Vec<String>,
+    tags: Vec<String>,
+    tags_rev: u64,
 }
 
 struct CachedImage {
@@ -428,6 +444,11 @@ pub struct ViewerState {
     thumb_failures: HashMap<JobKey, Instant>,
     thumb_fail_counts: HashMap<JobKey, u8>,
     thumb_lru: VecDeque<ThumbKey>,
+    thumb_lru_pending: Vec<ThumbKey>,
+    thumb_lru_frame: u64,
+    thumb_lookup_scratch: std::cell::RefCell<ThumbKey>,
+    thumb_filter_cache: std::cell::RefCell<ThumbFilterCache>,
+    prefetched_fits: VecDeque<PrefetchedFit>,
     pub pdf_page_count_hint: HashMap<PathBuf, usize>,
     gif_frames: Vec<crate::decode::GifFrame>,
     pub gif_frame_idx: usize,
@@ -612,6 +633,19 @@ impl ViewerState {
             thumb_failures: HashMap::new(),
             thumb_fail_counts: HashMap::new(),
             thumb_lru: VecDeque::new(),
+            thumb_lru_pending: Vec::new(),
+            thumb_lru_frame: 0,
+            thumb_lookup_scratch: std::cell::RefCell::new(ThumbKey {
+                path: PathBuf::new(),
+                page: 0,
+            }),
+            thumb_filter_cache: std::cell::RefCell::new(ThumbFilterCache {
+                exts_dirty: true,
+                exts: Vec::new(),
+                tags: Vec::new(),
+                tags_rev: u64::MAX,
+            }),
+            prefetched_fits: VecDeque::new(),
             pdf_page_count_hint: HashMap::new(),
             gif_frames: Vec::new(),
             gif_frame_idx: 0,
@@ -883,6 +917,7 @@ impl ViewerState {
                         &self.file_snapshots,
                     );
                     self.all_files = all;
+                    self.thumb_filter_cache.borrow_mut().exts_dirty = true;
                     self.apply_browse_filter(Some(&cur_key));
                     if current_changed {
                         self.reload_current_after_external_change();
@@ -945,7 +980,6 @@ impl ViewerState {
         }
     }
 
-    #[cfg(test)]
     fn snapshot_stamp(&self, path: &Path) -> Option<FileStamp> {
         self.file_snapshots
             .get(&norm_key(path))
@@ -1311,6 +1345,7 @@ impl ViewerState {
         }
         self.file_snapshots = next_snapshots;
         self.all_files = all;
+        self.thumb_filter_cache.borrow_mut().exts_dirty = true;
         self.pending_current_reload
             .retain(|key| alive_keys.contains(key));
         self.pool.clear_low_queue();
@@ -1373,6 +1408,7 @@ impl ViewerState {
         self.thumb_dimensions.retain(|k, _| norm_key(&k.path) != nk);
         self.thumb_failed.retain(|k| norm_key(&k.path) != nk);
         self.thumb_lru.retain(|k| norm_key(&k.path) != nk);
+        self.thumb_lru_pending.clear();
         self.pdf_page_count_hint.retain(|lp, _| norm_key(lp) != nk);
         self.thumb_failures
             .retain(|k, _| !job_key_matches_path(k, &nk));
@@ -1396,8 +1432,11 @@ impl ViewerState {
     /// 重置文件相关页码与旋转（保留用户当前缩放/平移视图状态），只发起一次完整加载。
     fn reload_current_after_external_change(&mut self) {
         self.invalidate_changed_path_caches_for_current();
-        if let Some(path) = self.current_path() {
-            self.pending_current_reload.insert(norm_key(path));
+        if let Some(path) = self.current_path().map(Path::to_path_buf) {
+            self.pending_current_reload.insert(norm_key(&path));
+            let norm = norm_key(&path);
+            self.prefetched_fits
+                .retain(|entry| norm_key(&entry.key.path) != norm);
         }
         self.view = None;
         self.pending_image = None;
@@ -1655,6 +1694,7 @@ impl ViewerState {
         all.retain(|p| seen.insert(norm_key(p)));
         let target = all.get(index.min(all.len().saturating_sub(1))).map(|p| norm_key(p));
         self.all_files = all;
+        self.thumb_filter_cache.borrow_mut().exts_dirty = true;
         self.files = self.all_files.clone();
         let all_keys: HashSet<String> = self.all_files.iter().map(|p| norm_key(p)).collect();
         self.thumb_textures.retain(|k, _| all_keys.contains(&norm_key(&k.path)));
@@ -1986,6 +2026,9 @@ impl ViewerState {
         self.thumb_fail_counts.clear();
         self.thumb_lru.clear();
         self.pending_image = None;
+        self.prefetched_fits.clear();
+        self.pool.retain_fit_prefetch(|_, _| false);
+        self.thumb_lru_pending.clear();
         self.last_drawn_corners = None;
         self.raster_detail = None;
         self.loading = false;
@@ -2495,19 +2538,41 @@ impl ViewerState {
     fn begin_image_change(&mut self) {
         // Keep the last painted image while decoding. Once the new texture is
         // drawn, there is only one quad on the canvas.
-        if let Some(corners) = self.last_drawn_corners.take()
+        let target_is_engine = self.current_image_key().is_some_and(|k| {
+            let kind = decode::detect_kind(&k.path);
+            self.is_engine_managed_key(&k, kind)
+        });
+        if target_is_engine {
+            // 引擎路径下 main.rs 只在 view 或 engine.fit_texture() 非空时调用 draw_canvas_image，
+            // 因此把上一帧留在 view 中直接作为 engine.draw 的 fallback，避免旧引擎清空后闪白。
+            if self.view.is_none()
+                && let Some(prev) = self.pending_image.take()
+                && Some(prev.key.path.as_path()) != self.current_path()
+            {
+                self.view = Some(CurrentImage {
+                    key: prev.key,
+                    texture: prev.texture,
+                    meta: prev.meta,
+                    kind: prev.kind,
+                    provisional: true,
+                    logical_size: None,
+                });
+            } else {
+                self.pending_image = None;
+            }
+            self.last_drawn_corners = None;
+        } else if let Some(corners) = self.last_drawn_corners.take()
             && let Some(view) = self.view.take()
         {
-            // Replace an older pending frame with the most recently painted
-            // image. This keeps rapid A → B → C navigation from flashing A
-            // again after B has already appeared as a provisional preview.
             self.pending_image = Some(PendingImage {
+                key: view.key,
                 texture: view.texture,
+                meta: view.meta,
+                kind: view.kind,
                 corners,
             });
         } else if self.pending_image.is_some() {
             self.view = None;
-            self.last_drawn_corners = None;
         }
         self.drag_preview = None;
         self.raster_detail = None;
@@ -2536,7 +2601,9 @@ impl ViewerState {
         }
         let kind = self.kind.unwrap_or_else(|| decode::detect_kind(&path));
         if self.is_engine_managed_key(&ImageKey { path: path.clone(), page }, kind) {
-            self.engine.open(ctx, &path, page, kind, None);
+            let cur_key = ImageKey { path: path.clone(), page };
+            let initial_fit = self.take_prefetched_fit(&cur_key);
+            self.engine.open(ctx, &path, page, kind, initial_fit);
             self.last_engine_sync = Some(key);
             self.raster_detail = None;
             self.raster_detail_failed = None;
@@ -2547,12 +2614,84 @@ impl ViewerState {
         }
     }
 
+    fn adjacent_targets(&self) -> Vec<ImageKey> {
+        let Some(current) = self.current_image_key() else {
+            return Vec::new();
+        };
+        let kind = self.kind.unwrap_or_else(|| decode::detect_kind(&current.path));
+        if kind.supports_pages() && self.page_count > 1 {
+            let mut targets = Vec::new();
+            for dir in [self.navigation_dir, -self.navigation_dir] {
+                if dir == 0 {
+                    continue;
+                }
+                let next = current.page as isize + isize::from(dir);
+                if next >= 0 && next < self.page_count as isize {
+                    targets.push(ImageKey { path: current.path.clone(), page: next as usize });
+                }
+            }
+            return targets;
+        }
+        let Some(index) = self.current_idx else {
+            return Vec::new();
+        };
+        let n = self.files.len();
+        if n <= 1 {
+            return Vec::new();
+        }
+        let mut targets = Vec::new();
+        for dir in [self.navigation_dir, -self.navigation_dir] {
+            if dir == 0 {
+                continue;
+            }
+            let next = if dir > 0 { (index + 1) % n } else { (index + n - 1) % n };
+            let path = self.files[next].clone();
+            let target = ImageKey { path, page: 0 };
+            if target != current && !targets.contains(&target) {
+                targets.push(target);
+            }
+        }
+        targets
+    }
+
     fn prefetch_adjacent(&mut self) {
+        let targets = self.adjacent_targets();
+        self.pool.retain_fit_prefetch(|p, page| {
+            targets
+                .iter()
+                .any(|t| t.path == p && t.page == page)
+        });
+        self.prune_prefetched_fits();
+
         let Some(current) = self.current_image_key() else { return };
         let kind = self.kind.unwrap_or_else(|| decode::detect_kind(&current.path));
         if self.is_engine_managed_key(&current, kind) {
+            for target in &targets {
+                let target_kind = decode::detect_kind(&target.path);
+                if !self.is_engine_managed_key(target, target_kind) || target_kind == FileKind::Tiff {
+                    continue;
+                }
+                let target_size = self
+                    .snapshot_stamp(&target.path)
+                    .map(|st| st.1)
+                    .unwrap_or(0);
+                if target_size > 150 * 1024 * 1024
+                    || self.prefetched_fits.iter().any(|entry| entry.key == *target)
+                    || self.pool.is_inflight(&JobKey::FitPrefetch {
+                        path: target.path.clone(),
+                        page: target.page,
+                    })
+                {
+                    continue;
+                }
+                self.pool.submit_prefetch(JobKey::FitPrefetch {
+                    path: target.path.clone(),
+                    page: target.page,
+                });
+            }
             return;
         }
+
         let cur_size = self
             .file_snapshots
             .get(&norm_key(&current.path))
@@ -2562,42 +2701,94 @@ impl ViewerState {
         if kind == FileKind::Tiff || cur_size > 150 * 1024 * 1024 {
             return;
         }
-        let mut target = current.clone();
-        if kind.supports_pages() && self.page_count > 1 {
-            let next = current.page as isize + isize::from(self.navigation_dir);
-            if next < 0 || next >= self.page_count as isize {
-                return;
-            }
-            target.page = next as usize;
-        } else {
-            let Some(index) = self.current_idx else { return };
-            let Some(next) = index.checked_add_signed(isize::from(self.navigation_dir)) else {
-                return;
-            };
-            if next >= self.files.len() {
-                return;
-            }
-            target.path = self.files[next].clone();
-            let target_size = self
-                .file_snapshots
-                .get(&norm_key(&target.path))
-                .and_then(|p| p.map(|props| props.size))
-                .or_else(|| { #[cfg(test)] record_ui_disk_io_for_test(); std::fs::metadata(&target.path).ok().map(|m| m.len()) })
-                .unwrap_or(u64::MAX);
-            if target_size > 150 * 1024 * 1024 {
-                return;
-            }
-        }
-        if self.full_cache.iter().any(|entry| entry.key == target) {
+        let Some(target) = targets.into_iter().next() else {
             return;
-        }
-        if decode::detect_kind(&target.path) == FileKind::Tiff {
+        };
+        let target_size = self
+            .file_snapshots
+            .get(&norm_key(&target.path))
+            .and_then(|p| p.map(|props| props.size))
+            .or_else(|| { #[cfg(test)] record_ui_disk_io_for_test(); std::fs::metadata(&target.path).ok().map(|m| m.len()) })
+            .unwrap_or(u64::MAX);
+        if target_size > 150 * 1024 * 1024
+            || self.full_cache.iter().any(|entry| entry.key == target)
+            || decode::detect_kind(&target.path) == FileKind::Tiff
+        {
             return;
         }
         self.pool.submit_prefetch(JobKey::Full {
             path: target.path,
             page: target.page,
         });
+    }
+
+    fn snapshot_stamp_matches(&self, path: &Path, observed: Option<FileStamp>) -> bool {
+        self.snapshot_stamp(path).is_none_or(|known| Some(known) == observed)
+    }
+
+    fn prune_prefetched_fits(&mut self) {
+        let current = self.current_image_key();
+        let adjacent = self.adjacent_targets();
+        let snapshots = &self.file_snapshots;
+        self.prefetched_fits.retain(|entry| {
+            let still_relevant = current.as_ref() == Some(&entry.key)
+                || adjacent.iter().any(|k| k == &entry.key);
+            let stamp_ok = snapshots
+                .get(&norm_key(&entry.key.path))
+                .copied()
+                .flatten()
+                .and_then(browse::FileProps::stamp)
+                .is_none_or(|known| Some(known) == entry.stamp);
+            still_relevant && stamp_ok
+        });
+        while self.prefetched_fits.len() > 2 {
+            let cur_key = current.as_ref();
+            let pos = self
+                .prefetched_fits
+                .iter()
+                .position(|entry| cur_key != Some(&entry.key))
+                .unwrap_or(0);
+            self.prefetched_fits.remove(pos);
+        }
+    }
+
+    fn cache_prefetched_fit(
+        &mut self,
+        key: ImageKey,
+        stamp: Option<FileStamp>,
+        decoded: &DecodedFull,
+    ) {
+        let current = self.current_image_key();
+        if current.as_ref() == Some(&key)
+            || !self.snapshot_stamp_matches(&key.path, stamp)
+            || !self.adjacent_targets().contains(&key)
+        {
+            return;
+        }
+        self.prefetched_fits.retain(|entry| entry.key != key);
+        self.prefetched_fits.push_back(PrefetchedFit {
+            key,
+            stamp,
+            rgba: decoded.rgba.clone(),
+        });
+        self.prune_prefetched_fits();
+    }
+
+    fn take_prefetched_fit(&mut self, key: &ImageKey) -> Option<(image::RgbaImage, f32)> {
+        let pos = self
+            .prefetched_fits
+            .iter()
+            .position(|entry| &entry.key == key)?;
+        if !self.snapshot_stamp_matches(&key.path, self.prefetched_fits[pos].stamp) {
+            self.prefetched_fits.remove(pos);
+            return None;
+        }
+        let entry = self.prefetched_fits.remove(pos).unwrap();
+        let rgba = Arc::try_unwrap(entry.rgba).unwrap_or_else(|arc| arc.as_ref().clone());
+        if rgba.width() == 0 || rgba.height() == 0 {
+            return None;
+        }
+        Some((rgba, 1.0))
     }
 
     fn request_full_current(&mut self) {
@@ -2687,6 +2878,7 @@ impl ViewerState {
             if self.thumb_open {
                 self.submit_thumb_job(&key.path, key.page, 1);
             }
+            self.prefetch_adjacent();
             return;
         }
         let job = JobKey::Full {
@@ -2795,6 +2987,7 @@ impl ViewerState {
         crate::png_stream::release_path(path);
         let norm = norm_key(path);
         self.full_cache.retain(|c| norm_key(&c.key.path) != norm);
+        self.prefetched_fits.retain(|entry| norm_key(&entry.key.path) != norm);
     }
 
     fn install_current_texture(
@@ -2870,6 +3063,7 @@ impl ViewerState {
         self.drain_hi_res_results(ctx);
         self.sync_engine_for_current(ctx);
         self.engine.poll(ctx);
+        self.flush_thumb_lru_touches();
         self.drain_lightweight_meta();
         self.sync_engine_page_count();
         if let Some((lw, lh)) = self.engine.logical_size()
@@ -3227,6 +3421,12 @@ impl ViewerState {
                     self.last_drawn_corners = None;
                 }
                 self.pending_image = None;
+                if let Some(cur_key) = self.current_image_key()
+                    && self.view.as_ref().is_some_and(|v| v.key != cur_key)
+                {
+                    self.view = None;
+                    self.last_drawn_corners = None;
+                }
             }
         }
         for out in self.pool.drain() {
@@ -3239,6 +3439,20 @@ impl ViewerState {
                 prefetch,
                 source_stamp,
             } = out;
+            if !provisional
+                && let JobKey::FitPrefetch { path, page } = &output_key
+            {
+                if let Ok(decoded) = &result
+                    && decoded.rgba.width() > 0
+                {
+                    self.cache_prefetched_fit(
+                        ImageKey { path: path.clone(), page: *page },
+                        source_stamp,
+                        decoded,
+                    );
+                }
+                continue;
+            }
             if !provisional
                 && let JobKey::Full { path, .. }
                 | JobKey::Thumb { path, .. } = &output_key
@@ -3509,6 +3723,7 @@ impl ViewerState {
                         }
                     }
                 }
+                JobKey::FitPrefetch { .. } => {}
             }
         }
         self.tick_loading_watchdog();
@@ -3637,23 +3852,83 @@ impl ViewerState {
     }
 
     pub fn touch_thumb(&mut self, path: &Path, page: usize) {
-        let key = ThumbKey {
-            path: path.to_path_buf(),
-            page,
-        };
-        if self.thumb_textures.get(&key).is_some_and(|tex| tex.is_some()) {
-            self.thumb_lru.retain(|k| k != &key);
-            self.thumb_lru.push_back(key);
+        let frame = self
+            .ui_ctx
+            .as_ref()
+            .map(|ctx| ctx.cumulative_frame_nr())
+            .unwrap_or(self.thumb_lru_frame);
+        if frame != self.thumb_lru_frame {
+            self.flush_thumb_lru_touches();
+            self.thumb_lru_frame = frame;
+        }
+        let should_queue = self.with_thumb_key(path, page, |key| {
+            self.thumb_textures.get(key).is_some_and(|tex| tex.is_some())
+                && !self.thumb_lru_pending.contains(key)
+        });
+        if should_queue {
+            self.thumb_lru_pending.push(ThumbKey {
+                path: path.to_path_buf(),
+                page,
+            });
         }
     }
 
+    pub(crate) fn flush_thumb_lru_touches(&mut self) {
+        if self.thumb_lru_pending.is_empty() {
+            return;
+        }
+        let pending: Vec<ThumbKey> = std::mem::take(&mut self.thumb_lru_pending);
+        self.thumb_lru.retain(|k| !pending.contains(k));
+        self.thumb_lru.extend(pending);
+    }
+
+    fn with_thumb_key<R>(&self, path: &Path, page: usize, f: impl FnOnce(&ThumbKey) -> R) -> R {
+        let mut scratch = self.thumb_lookup_scratch.borrow_mut();
+        scratch.path.clear();
+        scratch.path.push(path);
+        scratch.page = page;
+        f(&scratch)
+    }
+
     pub fn thumb_for_path(&self, path: &Path) -> Option<&TextureHandle> {
-        self.thumb_textures
-            .get(&ThumbKey {
-                path: path.to_path_buf(),
-                page: 0,
-            })
-            .and_then(|t| t.as_ref())
+        self.with_thumb_key(path, 0, |k| {
+            self.thumb_textures.get(k).and_then(|entry| entry.as_ref())
+        })
+    }
+
+    pub fn thumb_for_page(&self, path: &Path, page: usize) -> Option<TextureHandle> {
+        self.with_thumb_key(path, page, |k| {
+            self.thumb_textures.get(k).and_then(|entry| entry.clone())
+        })
+    }
+
+    pub fn thumb_snapshot_for_path(&self, path: &Path) -> (Option<TextureHandle>, bool) {
+        self.with_thumb_key(path, 0, |k| {
+            let entry = self.thumb_textures.get(k);
+            let tex = entry.and_then(|v| v.as_ref()).cloned();
+            let failed = entry.is_some_and(|v| v.is_none()) && self.thumb_failed.contains(k);
+            (tex, failed)
+        })
+    }
+
+    pub fn thumb_filter_options(&self) -> (Vec<String>, Vec<String>) {
+        let mut cache = self.thumb_filter_cache.borrow_mut();
+        if cache.exts_dirty {
+            let mut exts: Vec<String> = self
+                .all_files
+                .iter()
+                .filter_map(|p| p.extension().map(|e| e.to_string_lossy().to_lowercase()))
+                .collect();
+            exts.sort();
+            exts.dedup();
+            cache.exts = exts;
+            cache.exts_dirty = false;
+        }
+        if cache.tags_rev != self.config.tags_rev {
+            cache.tags = self.config.all_tags();
+            cache.tags_rev = self.config.tags_rev;
+        }
+        (cache.exts.clone(), cache.tags.clone())
     }
 
     pub fn thumb_source_dimensions(&self, path: &Path, page: usize) -> Option<(u32, u32)> {
@@ -3668,12 +3943,10 @@ impl ViewerState {
     /// 该缩略图是否"加载失败"（区别于"尚未加载"）。main.rs 据此画破损图标。
     /// 重试期内为 true；超过重试间隔重新入队后回到 false（显示为加载中）。
     pub fn thumb_failed(&self, path: &Path, page: usize) -> bool {
-        let key = ThumbKey {
-            path: path.to_path_buf(),
-            page,
-        };
-        self.thumb_textures.get(&key).is_some_and(|v| v.is_none())
-            && self.thumb_failed.contains(&key)
+        self.with_thumb_key(path, page, |k| {
+            self.thumb_textures.get(k).is_some_and(|v| v.is_none())
+                && self.thumb_failed.contains(k)
+        })
     }
 
     /// 当前画面的 CPU 小图（用于柔焦色晕背景，无需回读 GPU 纹理）
@@ -3976,7 +4249,21 @@ impl ViewerState {
         !(positive && negative)
     }
 
+    fn engine_showing_retained_view(&self) -> bool {
+        let Some(view) = self.view.as_ref() else { return false };
+        self.current_image_key().is_some_and(|ck| {
+            view.key != ck
+                && self.engine.is_key_active(&ck.path, ck.page)
+                && !self.engine.is_ready()
+        })
+    }
+
     pub fn base_size_for_texture(&self, tex: &TextureHandle) -> Vec2 {
+        if self.engine_showing_retained_view()
+            && let Some(view) = self.view.as_ref()
+        {
+            return view.display_base_size();
+        }
         if self.engine.is_ready_or_active()
             && let Some((w, h)) = self.engine.logical_size()
         {
@@ -4037,6 +4324,15 @@ impl ViewerState {
             self.engine.is_key_active(&ck.path, ck.page)
         });
         let checker = self.canvas_bg == CanvasBg::Checkerboard;
+        if self.engine_showing_retained_view() {
+            // 新 fit_tex 未就绪时按上一帧自身宽高比原样绘制，避免被拉伸到新逻辑尺寸；
+            // fit_tex（预取 initial_fit 或底图）一到即由下方 engine.draw 无缝替换。
+            self.last_drawn_corners = Some(corners);
+            draw_canvas_quad(ui, canvas_rect, tex, &corners, 1.0);
+            self.loading = false;
+            ui.ctx().request_repaint();
+            return;
+        }
         let engine_handled = engine_for_current
             && self.engine.draw(
                 ui,
@@ -5563,6 +5859,11 @@ impl ViewerState {
         self.error = Some("已取消输入密码：此 PDF 已加密，需要密码打开".into());
     }
 
+    /// 强制重新解码当前文件（用于外部依赖组件安装完成后原地重试，不要求文件 mtime 变化）。
+    pub fn retry_current(&mut self) {
+        self.reload_current_after_external_change();
+    }
+
     pub fn retry_pdf_password(&mut self) {
         let path = self
             .current_path()
@@ -5887,6 +6188,7 @@ impl ViewerState {
                 }
             }
             self.config.tags.insert(new_tag_key, merged);
+            self.config.tags_rev = self.config.tags_rev.wrapping_add(1);
         }
     }
 
@@ -6390,6 +6692,182 @@ fn draw_textured_quad(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adjacent_fit_prefetch_cache_stays_bounded_and_stamp_scoped() {
+        let (_t, paths) = make_media(&[
+            ("a.png", 80, 60),
+            ("b.png", 80, 60),
+            ("c.png", 80, 60),
+            ("d.png", 80, 60),
+        ]);
+        let ctx = egui::Context::default();
+        let mut st = ViewerState::new(test_config());
+        st.set_files(paths.clone(), 1);
+        st.drain_results(&ctx);
+        st.pool.retain_fit_prefetch(|_, _| false);
+        st.prefetched_fits.clear();
+
+        let make_fit = |w: u32| DecodedFull {
+            rgba: Arc::new(image::RgbaImage::from_pixel(w, 40, image::Rgba([10, 20, 30, 255]))),
+            meta: crate::decode::FileMeta {
+                width: w,
+                height: 40,
+                ..Default::default()
+            },
+            kind: FileKind::Raster,
+            gif_frames: Vec::new(),
+        };
+        // 把非相邻文件 D 塞进来：插入时只拒绝当前图，prune 后立即淘汰非相邻项。
+        let far_key = ImageKey { path: paths[3].clone(), page: 0 };
+        st.cache_prefetched_fit(far_key.clone(), None, &make_fit(60));
+        assert!(st.prefetched_fits.is_empty(), "非相邻预取结果不得常驻缓存");
+
+        // 模拟 A（prev）与 C（next）入缓存，再伪造一条陈旧 stamp 与重复 key 更新。
+        let a_key = ImageKey { path: paths[0].clone(), page: 0 };
+        let c_key = ImageKey { path: paths[2].clone(), page: 0 };
+        st.cache_prefetched_fit(a_key.clone(), st.snapshot_stamp(&a_key.path), &make_fit(60));
+        st.cache_prefetched_fit(c_key.clone(), st.snapshot_stamp(&c_key.path), &make_fit(64));
+        assert_eq!(st.prefetched_fits.len(), 2);
+
+        // 同一 key 重复写入不增长条数；匹配快照 stamp 可写入，错误 stamp 拒绝写入。
+        st.cache_prefetched_fit(c_key.clone(), st.snapshot_stamp(&c_key.path), &make_fit(70));
+        assert_eq!(st.prefetched_fits.len(), 2);
+        assert!(st.prefetched_fits.iter().any(|e| e.key == c_key && e.rgba.width() == 70));
+
+        // 若文件快照已知具体 stamp，旧 stamp 的结果应被拒绝，匹配 stamp 被接受。
+        let a_stamp = st.file_snapshots[&norm_key(&a_key.path)].and_then(|p| p.stamp());
+        if let Some(stamp) = a_stamp {
+            st.cache_prefetched_fit(a_key.clone(), Some((stamp.0 + 1, stamp.1)), &make_fit(999));
+            assert!(st.prefetched_fits.iter().all(|e| e.rgba.width() != 999));
+            st.cache_prefetched_fit(a_key.clone(), Some(stamp), &make_fit(72));
+            assert!(st.prefetched_fits.iter().any(|e| e.key == a_key && e.rgba.width() == 72));
+        }
+
+        let initial = st.take_prefetched_fit(&a_key).map(|(img, _)| img.width());
+        assert_eq!(initial, Some(72));
+        assert!(!st.prefetched_fits.iter().any(|e| e.key == a_key));
+
+        // 导航到最左端再移动：缓存最多保留相邻 2 项，永不无限累积。
+        st.select_index(0, -1.0);
+        for idx in 0..paths.len() {
+            st.select_index(idx, 1.0);
+            st.prefetched_fits.push_back(PrefetchedFit {
+                key: ImageKey { path: paths[idx].clone(), page: 0 },
+                stamp: st.snapshot_stamp(&paths[idx]),
+                rgba: Arc::new(image::RgbaImage::new(4, 4)),
+            });
+            st.prefetched_fits.push_back(PrefetchedFit {
+                key: ImageKey { path: paths[idx].clone(), page: 0 },
+                stamp: st.snapshot_stamp(&paths[idx]),
+                rgba: Arc::new(image::RgbaImage::new(4, 4)),
+            });
+            st.prefetched_fits.push_back(PrefetchedFit {
+                key: far_key.clone(),
+                stamp: st.snapshot_stamp(&far_key.path),
+                rgba: Arc::new(image::RgbaImage::new(4, 4)),
+            });
+            st.prune_prefetched_fits();
+            assert!(st.prefetched_fits.len() <= 2, "缓存容量不得超过 2");
+            let cur = st.current_image_key();
+            let adj = st.adjacent_targets();
+            assert!(st.prefetched_fits.iter().all(|e| {
+                cur.as_ref() == Some(&e.key) || adj.contains(&e.key)
+            }));
+        }
+
+        st.close_to_home();
+        assert!(st.prefetched_fits.is_empty());
+        assert!(st.pending_image.is_none());
+        assert!(st.view.is_none());
+    }
+
+    #[test]
+    fn adjacent_fit_prefetch_decodes_on_pool_and_warms_engine_initial_fit() {
+        let (_t, paths) = make_media(&[("p1.png", 640, 400), ("p2.png", 640, 400), ("p3.png", 640, 400)]);
+        let ctx = egui::Context::default();
+        let mut st = ViewerState::new(test_config());
+        st.set_files(paths.clone(), 0);
+        let warmed = pump_until(&mut st, &ctx, Duration::from_secs(20), |st| {
+            st.prefetched_fits
+                .iter()
+                .any(|entry| entry.key.path == paths[1] || entry.key.path == paths[2])
+        });
+        assert!(warmed, "引擎路径下相邻 fit 预读应把结果投递进 prefetched_fits 缓存");
+        st.pool.retain_fit_prefetch(|_, _| false);
+        assert!(st.prefetched_fits.len() <= 2);
+
+        let target_path = st.prefetched_fits[0].key.path.clone();
+        let idx = st.files.iter().position(|p| p == &target_path).unwrap();
+        st.select_index(idx, 1.0);
+        // 立即同步引擎：prefetched fit 应直接作为 initial_fit 安装，无需等待后台底图。
+        st.sync_engine_for_current(&ctx);
+        assert!(st.engine.is_key_active(&target_path, 0));
+        assert!(st.engine.is_ready(), "命中 fit 预取缓存时首帧即具备 fit_tex");
+        st.close_to_home();
+    }
+
+    #[test]
+    fn engine_switch_retains_previous_frame_until_new_fit_and_clears_on_error_or_home() {
+        let (_t, paths) = make_media(&[("a-wide.png", 120, 40), ("b-tall.png", 40, 120)]);
+        let (a, b) = (paths[0].clone(), paths[1].clone());
+        let ctx = egui::Context::default();
+        let mut st = ViewerState::new(test_config());
+        st.set_files(paths.clone(), 0);
+        assert!(pump_until(&mut st, &ctx, Duration::from_secs(20), |st| {
+            st.view.as_ref().is_some_and(|v| v.key.path == a && !v.provisional)
+                && st.engine.is_key_active(&a, 0)
+                && st.engine.is_ready()
+        }));
+        st.last_drawn_corners = Some([
+            pos2(100.0, 80.0),
+            pos2(340.0, 80.0),
+            pos2(340.0, 160.0),
+            pos2(100.0, 160.0),
+        ]);
+        let a_tex_id = st.view.as_ref().unwrap().texture.id();
+
+        st.select_index(1, 1.0);
+        assert_eq!(st.current_path(), Some(b.as_path()));
+        let retained_tex = st
+            .view
+            .as_ref()
+            .expect("引擎切换期间 self.view 必须保留旧帧")
+            .texture
+            .clone();
+        assert_eq!(st.view.as_ref().unwrap().key.path, a, "过渡期 view.key 仍标识旧图供 stale-frame 判断");
+        assert_eq!(retained_tex.id(), a_tex_id);
+        assert_eq!(st.base_size_for_texture(&retained_tex), Vec2::new(120.0, 40.0));
+
+        // 模拟主循环 tick 已让引擎接管 B 但 B 的 fit_tex 尚未就绪：
+        // view 保留旧 A，base_size_for_texture 仍使用旧 A 宽高比而不是新 B 逻辑尺寸。
+        st.sync_engine_for_current(&ctx);
+        if st.engine.is_key_active(&b, 0) && !st.engine.is_ready() {
+            assert!(st.engine_showing_retained_view());
+            assert_eq!(st.base_size_for_texture(&retained_tex), Vec2::new(120.0, 40.0));
+            assert!(st.canvas_shows_stale_frame(), "新图就绪前仍视为 stale frame，拦截删除当前 B");
+        }
+
+        // 确认引擎解码错误会清掉保留的旧帧并交给 main.rs 错误卡片展示。
+        let corrupt = paths[0].parent().unwrap().join("corrupt.png");
+        std::fs::write(&corrupt, b"not a real png payload").unwrap();
+        st.files.push(corrupt.clone());
+        st.select_index(2, 1.0);
+        st.last_drawn_corners = Some([
+            pos2(100.0, 80.0),
+            pos2(340.0, 80.0),
+            pos2(340.0, 160.0),
+            pos2(100.0, 160.0),
+        ]);
+        let saw_error = pump_until(&mut st, &ctx, Duration::from_secs(20), |st| st.error.is_some());
+        assert!(saw_error, "损坏 PNG 应触发引擎 BaseFailed 错误状态");
+        assert!(st.view.is_none(), "引擎错误确认后必须清空保留的旧帧，避免永久停在旧图");
+
+        st.close_to_home();
+        assert!(st.view.is_none() && st.pending_image.is_none());
+        assert!(st.prefetched_fits.is_empty());
+        assert!(!st.engine.is_key_active(&b, 0));
+    }
 
     #[test]
     fn raster_detail_region_is_padded_and_bounded() {
@@ -7312,7 +7790,11 @@ mod tests {
         st.next_file();
         st.next_file();
         assert_eq!(st.current_path(), Some(c.as_path()));
-        assert_eq!(view_path(&st), None);
+        assert_eq!(
+            view_path(&st),
+            Some(a.as_path()),
+            "引擎切换过渡期在 view 中保留上一张已绘制帧直到新 fit 底图就绪"
+        );
         // 主循环 tick 已让引擎接管 C，但首帧还没就绪（确定性构造，不等线程）
         st.engine.open(&ctx, &c, 0, FileKind::Raster, None);
         assert!(st.engine.is_key_active(&c, 0) && !st.engine.is_ready());
@@ -8735,13 +9217,17 @@ fn strip_matching_extension(stem: &str, orig_ext: Option<&str>) -> String {
 
 fn job_key_matches_path(key: &JobKey, norm_path: &str) -> bool {
     match key {
-        JobKey::Thumb { path, .. } | JobKey::Full { path, .. } => norm_key(path) == norm_path,
+        JobKey::Thumb { path, .. }
+        | JobKey::Full { path, .. }
+        | JobKey::FitPrefetch { path, .. } => norm_key(path) == norm_path,
     }
 }
 
 fn job_key_path_matches_set(key: &JobKey, set: &HashSet<String>) -> bool {
     match key {
-        JobKey::Thumb { path, .. } | JobKey::Full { path, .. } => set.contains(&norm_key(path)),
+        JobKey::Thumb { path, .. }
+        | JobKey::Full { path, .. }
+        | JobKey::FitPrefetch { path, .. } => set.contains(&norm_key(path)),
     }
 }
 

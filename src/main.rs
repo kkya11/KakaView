@@ -1,7 +1,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 use kakaview_core::{
-    ambient, assoc, config, icons, platform, state, theme, widgets, window_shell,
+    ambient, assoc, config, gs_runtime, icons, platform, state, theme, widgets, window_shell,
 };
 
 use std::path::{Path, PathBuf};
@@ -100,11 +100,18 @@ struct KakaViewApp {
     cursor_hidden_by_app: bool,
     update: kakaview_core::updater::UpdateUi,
     update_notified: bool,
+    gs_install_pending: bool,
+    gs_install_seen_progress: bool,
     qa: Option<QaDriver>,
 }
 
 impl KakaViewApp {
-    fn new(cc: &eframe::CreationContext<'_>, initial_args: Vec<PathBuf>, demo: bool) -> Self {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        initial_args: Vec<PathBuf>,
+        demo: bool,
+        app_config: config::AppConfig,
+    ) -> Self {
         // 保持 egui 背景层透明，避免覆盖自绘毛玻璃纹理和画布底色。
         for th in [egui::Theme::Light, egui::Theme::Dark] {
             cc.egui_ctx.style_mut_of(th, |s| {
@@ -117,7 +124,7 @@ impl KakaViewApp {
         // 启动时绝不自动注册文件格式关联或缩略图处理器，尊重用户在设置里的勾选；
         // 仅在用户开启了「自动右键菜单」且缺失时于后台补齐一级右键菜单。
         let isolated = config::is_isolated_mode();
-        let mut st = ViewerState::new(config::AppConfig::load());
+        let mut st = ViewerState::new(app_config);
         let needs_context_menu = !isolated
             && st.config.auto_context_menu
             && !assoc::is_context_menu_registered();
@@ -211,6 +218,8 @@ impl KakaViewApp {
             cursor_hidden_by_app: false,
             update,
             update_notified: false,
+            gs_install_pending: false,
+            gs_install_seen_progress: false,
             qa: if qa_dir().is_some() {
                 std::thread::Builder::new()
                     .name("kakaview-qa-waker".into())
@@ -1488,6 +1497,23 @@ impl KakaViewApp {
         let password_err = self.st.is_current_pdf_password_cancelled() || (is_pdf_err && is_pdf_ext);
         let show_second_row = !password_err;
         let card_w = (rect.width() - pad * 2.0).clamp(240.0, if password_err { 500.0 } else { 440.0 });
+        let gs_needed = self
+            .st
+            .current_path()
+            .is_some_and(gs_runtime::needs_ghostscript);
+        let gs_status = if gs_needed {
+            match gs_runtime::status() {
+                gs_runtime::GsStatus::Installed => None,
+                status => Some(status),
+            }
+        } else {
+            None
+        };
+        let gs_row_h = if gs_status.is_some() {
+            theme::space::S + btn_h
+        } else {
+            0.0
+        };
         let card_h = pad
             + title_h
             + theme::space::S
@@ -1501,6 +1527,7 @@ impl KakaViewApp {
             } else {
                 0.0
             })
+            + gs_row_h
             + pad;
         let card = Rect::from_center_size(rect.center(), vec2(card_w, card_h));
         let mut sh = palette.shadow_card;
@@ -1665,6 +1692,95 @@ impl KakaViewApp {
                 }
             });
         });
+
+        if let Some(status) = gs_status {
+            let gs_row = Rect::from_min_size(
+                pos2(card.min.x + pad, card.max.y - pad - btn_h),
+                vec2(card_w - pad * 2.0, btn_h),
+            );
+            ui.scope_builder(egui::UiBuilder::new().max_rect(gs_row), |ui| {
+                ui.horizontal(|ui| match status {
+                    gs_runtime::GsStatus::Downloading { downloaded, total, stage } => {
+                        let pct = (downloaded.saturating_mul(100) / total.max(1)).min(100);
+                        ui.label(
+                            egui::RichText::new(format!("{stage} {pct}%"))
+                                .font(theme::font_body())
+                                .color(palette.ink_soft),
+                        );
+                    }
+                    gs_runtime::GsStatus::Failed { message } => {
+                        ui.label(
+                            egui::RichText::new("下载失败")
+                                .font(theme::font_body())
+                                .color(palette.danger),
+                        )
+                        .on_hover_text(message);
+                        ui.add_space(theme::space::S);
+                        if widgets::Button::new("重试下载预览组件")
+                            .variant(widgets::ButtonVariant::Secondary)
+                            .size(widgets::ButtonSize::Md)
+                            .icon(Icon::Download)
+                            .show(ui, Id::new("err-gs-retry"))
+                            .clicked()
+                            && gs_runtime::start_install()
+                        {
+                            self.gs_install_pending = true;
+                            self.gs_install_seen_progress = false;
+                        }
+                    }
+                    gs_runtime::GsStatus::NotInstalled | gs_runtime::GsStatus::Installed => {
+                        if widgets::Button::new("下载预览组件（约 65 MB）")
+                            .variant(widgets::ButtonVariant::Primary)
+                            .size(widgets::ButtonSize::Md)
+                            .icon(Icon::Download)
+                            .show(ui, Id::new("err-gs-install"))
+                            .clicked()
+                            && gs_runtime::start_install()
+                        {
+                            self.gs_install_pending = true;
+                            self.gs_install_seen_progress = false;
+                        }
+                    }
+                });
+            });
+        }
+    }
+
+    fn tick_gs_install(&mut self, ctx: &egui::Context) {
+        if !self.gs_install_pending {
+            return;
+        }
+        match gs_runtime::status() {
+            gs_runtime::GsStatus::Downloading { .. } => {
+                self.gs_install_seen_progress = true;
+                ctx.request_repaint_after(Duration::from_millis(200));
+            }
+            gs_runtime::GsStatus::Installed => {
+                let retry_now = self.gs_install_seen_progress
+                    || (self.st.error.is_some()
+                        && self
+                            .st
+                            .current_path()
+                            .is_some_and(gs_runtime::needs_ghostscript));
+                self.gs_install_pending = false;
+                self.gs_install_seen_progress = false;
+                if retry_now
+                    && self.st.error.is_some()
+                    && self
+                        .st
+                        .current_path()
+                        .is_some_and(gs_runtime::needs_ghostscript)
+                {
+                    self.st.retry_current();
+                    self.st.toast_success("预览组件已安装，正在重新加载");
+                }
+            }
+            gs_runtime::GsStatus::Failed { .. } => {
+                self.gs_install_pending = false;
+                self.gs_install_seen_progress = false;
+            }
+            gs_runtime::GsStatus::NotInstalled => {}
+        }
     }
 
     fn map_canvas_to_window(&self, p: Pos2) -> Option<Pos2> {
@@ -2596,9 +2712,16 @@ fn windows_lbutton_down() -> bool {
     true
 }
 
+fn load_logo_rgba() -> Option<image::RgbaImage> {
+    Some(
+        image::load_from_memory(include_bytes!("../assets/kakaview-logo.png"))
+            .ok()?
+            .to_rgba8(),
+    )
+}
+
 fn load_brand_texture(ctx: &egui::Context) -> Option<TextureHandle> {
-    let img = image::load_from_memory(include_bytes!("../assets/kakaview-logo.png")).ok()?;
-    let img = img.to_rgba8();
+    let img = load_logo_rgba()?;
     let ci = egui::ColorImage::from_rgba_unmultiplied(
         [img.width() as usize, img.height() as usize],
         img.as_raw(),
@@ -3433,14 +3556,23 @@ impl eframe::App for KakaViewApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(!want_cursor_hidden));
         }
 
-        let (cur_path, amb_src) = self.st.ambient_source();
-        self.ambient.sync_with_view(
-            amb_src.as_ref(),
-            cur_path.as_deref(),
-            &self.st.config.recents,
-        );
         if self.st.canvas_bg == CanvasBg::Glass {
             self.st.canvas_bg = CanvasBg::Ambient;
+        }
+        let ambient_enabled = matches!(self.st.canvas_bg, CanvasBg::Glass | CanvasBg::Ambient);
+        if ambient_enabled {
+            let (cur_path, amb_src) = self.st.ambient_source();
+            self.ambient.sync_with_view(
+                true,
+                amb_src.as_ref(),
+                cur_path.as_deref(),
+                &self.st.config.recents,
+            );
+        } else {
+            self.ambient.stop_activity();
+        }
+        if self.gs_install_pending {
+            self.tick_gs_install(ctx);
         }
 
         let cursor_rel = ctx.input(|i| i.pointer.hover_pos()).and_then(|p| {
@@ -3685,7 +3817,7 @@ fn main() -> eframe::Result<()> {
         std::process::exit(if r.is_ok() { 0 } else { 1 });
     }
 
-    // 安装：把程序本体与预览组件（pdfium.dll、Ghostscript）整套复制到目标目录，
+    // 安装：把程序本体与预览组件（pdfium.dll 等）整套复制到目标目录（Ghostscript 按需下载），
     // 注册文件关联并创建快捷方式。可选参数：目标目录、--silent（装完不自动启动）。
     if args.iter().any(|a| a == "--install") {
         let (target, silent) = match install_target_from_os_args(&args) {
@@ -3771,8 +3903,9 @@ fn main() -> eframe::Result<()> {
             }
         }
     }
+    let app_config = config::AppConfig::load();
     let new_window_flag = args.iter().any(|a| a == "--new-window");
-    let open_in_new_window_cfg = !isolated && config::AppConfig::load().open_in_new_window;
+    let open_in_new_window_cfg = !isolated && app_config.open_in_new_window;
     let force_new_window = !isolated && (new_window_flag || open_in_new_window_cfg);
     if force_new_window {
         // 新窗口仍使用正常用户配置目录，但拥有独立管道与互斥体，既不劫持主窗口 IPC，也不转发给主窗口
@@ -3859,7 +3992,7 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "KakaView",
         options,
-        Box::new(move |cc| Ok(Box::new(KakaViewApp::new(cc, raw_paths, demo)))),
+        Box::new(move |cc| Ok(Box::new(KakaViewApp::new(cc, raw_paths, demo, app_config)))),
     )
 }
 
@@ -3909,8 +4042,7 @@ fn install_target_from_os_args(
 }
 
 fn load_app_icon() -> Option<egui::IconData> {
-    let img = image::load_from_memory(include_bytes!("../assets/kakaview-logo.png")).ok()?;
-    let rgba = img.to_rgba8();
+    let rgba = load_logo_rgba()?;
     let (w, h) = (rgba.width(), rgba.height());
     Some(egui::IconData {
         rgba: rgba.into_raw(),
@@ -4417,6 +4549,8 @@ mod right_click_tests {
             cursor_hidden_by_app: false,
             update: kakaview_core::updater::UpdateUi::new(),
             update_notified: false,
+            gs_install_pending: false,
+            gs_install_seen_progress: false,
             qa: None,
         }
     }

@@ -19,7 +19,7 @@ pub mod platform;
 pub mod png_stream;
 pub mod psd_preview;
 pub mod region_decoder;
-pub mod render_cache;
+pub mod gs_runtime;
 pub mod single_instance;
 pub mod state;
 pub mod theme;

@@ -1,12 +1,14 @@
 # Third-party notices (第三方组件声明)
 
-KakaView 自有源代码基于 MIT License 开源（见 `LICENSE`）。安装包中附带的第三方组件保留其各自许可证，MIT 许可不改变这些组件的许可条款。完整许可证文本同时收录在安装目录的 `licenses/` 目录、`assets/` 目录及 `assets/gs/` 目录中。
+KakaView 自有源代码基于 MIT License 开源（见 `LICENSE`）。第三方组件保留其各自许可证，MIT 许可不改变这些组件的许可条款。安装包 / 便携包内第三方许可证文本收录在 `licenses/` 目录（Inter、Noto Sans SC、Lucide、pdfium-render 的许可证）和 `assets/` 目录（`LICENSE-PDFium.txt`）中。
 
-## Ghostscript 10.08.1
+## Ghostscript 10.08.1（可选按需下载组件）
 
-安装包在 `assets/gs/` 中附带便携版 Ghostscript 运行时，仅用于在独立子进程中渲染老版 AI 与 EPS 文件。Ghostscript 采用 **GNU Affero General Public License v3.0 (AGPLv3)** 许可，完整许可文本见 `assets/gs/COPYING.txt`。
+默认安装包与便携包**不再内置 Ghostscript**。当用户首次打开老版 AI 或 EPS 文件并点击「下载预览组件」时，程序会从 Artifex 官方发布地址自动下载 Ghostscript 10.08.1（并从 GitHub 官方 7-Zip 获取解包工具），校验 SHA-256 后安装到当前用户的 `%LOCALAPPDATA%\KakaView\runtime\gs`（若本机 `assets/gs/` 已存在便携版 Ghostscript，也会直接使用该目录）。Ghostscript 仅作为独立子进程调用，用于渲染老版 AI 与 EPS 文件。
 
-本运行时基于 Ghostscript 10.08.1，仅为减小体积移除了部分非必要字体（如 `gsdll64.dll` ROM 内已内置的重复 DroidSansFallback 字体）及非 Windows 渲染所需的打印驱动配置，未修改任何 C 源代码。对应版本的完整源代码 `ghostscript-10.08.1.tar.gz` 可从 Artifex 官方发布页获取：
+Ghostscript 采用 **GNU Affero General Public License v3.0 (AGPLv3)** 许可，其许可条款独立于 KakaView 的 MIT 许可。下载安装后完整许可文本位于运行时目录 `runtime/gs/COPYING.txt`（若使用本地 `assets/gs` 目录，则位于 `assets/gs/COPYING.txt`）。
+
+本组件基于官方 Ghostscript 10.08.1 发行包，未修改任何 C 源代码。对应版本的完整源代码 `ghostscript-10.08.1.tar.gz` 可从 Artifex 官方发布页获取：
 - https://github.com/ArtifexSoftware/ghostpdl-downloads/releases/tag/gs10081
 - https://github.com/ArtifexSoftware/ghostpdl
 - https://ghostscript.com/releases/gsdnld.html

@@ -134,25 +134,33 @@ fn probe_geometry(reader: &Reader, edge: u32) -> Option<((f32, f32, f32, f32), u
 }
 
 fn find_ghostscript() -> Option<PathBuf> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Some(dir) = self_dll_dir() {
-        // 打包布局：<app>/assets/kakaview_thumb.dll + <app>/assets/gs/bin/gswin64c.exe
-        candidates.push(dir.join("gs").join("bin").join("gswin64c.exe"));
-        // 源码树布局：target/<profile>/kakaview_thumb.dll -> ../../assets/gs/bin/gswin64c.exe
-        if let Some(parent) = dir.parent() {
-            candidates.push(parent.join("gs").join("bin").join("gswin64c.exe"));
-            if let Some(grand) = parent.parent() {
-                candidates.push(
-                    grand
-                        .join("assets")
-                        .join("gs")
-                        .join("bin")
-                        .join("gswin64c.exe"),
-                );
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(custom) = std::env::var_os("KAKAVIEW_GS_DIR").filter(|v| !v.is_empty()) {
+        roots.push(PathBuf::from(custom));
+    } else {
+        if let Some(dir) = self_dll_dir() {
+            roots.push(dir.join("gs"));
+            if let Some(parent) = dir.parent() {
+                roots.push(parent.join("gs"));
+                if let Some(grand) = parent.parent() {
+                    roots.push(grand.join("assets").join("gs"));
+                }
             }
         }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            roots.push(
+                PathBuf::from(local)
+                    .join("KakaView")
+                    .join("runtime")
+                    .join("gs"),
+            );
+        }
     }
-    candidates.into_iter().find(|p| p.is_file())
+    roots.into_iter().map(|root| root.join("bin").join("gswin64c.exe")).find(|p| {
+        p.is_file()
+            && p.parent()
+                .is_some_and(|bin| bin.join("gsdll64.dll").is_file())
+    })
 }
 
 fn self_dll_dir() -> Option<PathBuf> {
