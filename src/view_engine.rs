@@ -56,6 +56,15 @@ struct TileCacheEntry {
     last_used: u64,
 }
 
+#[derive(Debug, Clone)]
+pub struct InitialFit {
+    pub rgba: image::RgbaImage,
+    pub fit_scale: f32,
+    pub logical_width: u32,
+    pub logical_height: u32,
+    pub page_count: usize,
+}
+
 struct EngineSource {
     key: SourceKey,
     kind: FileKind,
@@ -67,6 +76,7 @@ struct EngineSource {
     preview_only: bool,
     fit_tex: Option<TextureHandle>,
     fit_scale: f32,
+    last_tile_bucket: Option<u32>,
     tiles: HashMap<TileKey, TileCacheEntry>,
     lru: VecDeque<TileKey>,
     tile_bytes: usize,
@@ -1005,7 +1015,7 @@ fn default_pdf_base_scale(_path: &Path) -> f32 {
     96.0 / 72.0
 }
 
-/// 位图分档：>=0.96 使用原像素 1000 档（tile_scale=1.0）；小于 1 时选择 1/4 步长的降采样密度，
+/// 位图分档：>=0.96 使用原像素 1000 档（tile_scale=1.0）；小于 1 时选择 1/16 步长的降采样密度，
 /// 保证纹理像素核心网格始终精确对齐。
 fn raster_tile_plan(scale_phys_raw: f32, fit_scale: f32) -> (u32, f32, bool) {
     if scale_phys_raw >= RASTER_NATIVE_HYSTERESIS {
@@ -1151,7 +1161,7 @@ impl ViewEngine {
         path: &Path,
         page: usize,
         kind: FileKind,
-        initial_fit: Option<(image::RgbaImage, f32)>,
+        initial_fit: Option<InitialFit>,
     ) {
         let key = (path.to_path_buf(), page);
         if self.current.as_ref().is_some_and(|s| {
@@ -1192,6 +1202,7 @@ impl ViewEngine {
             preview_only: false,
             fit_tex: None,
             fit_scale: 0.2,
+            last_tile_bucket: None,
             tiles: HashMap::new(),
             lru: VecDeque::new(),
             tile_bytes: 0,
@@ -1204,16 +1215,17 @@ impl ViewEngine {
             file_stamp: stamp,
             last_stamp_check: Instant::now(),
         };
-        if let Some((img, _)) = initial_fit {
-            let fs = (img.width() as f32 / lw.max(1) as f32).min(1.0);
-            let ci = color_image_from_rgba(img);
-            let over_limit = ci.size[0] > ctx.input(|i| i.max_texture_side)
-                || ci.size[1] > ctx.input(|i| i.max_texture_side);
-            let ci = fit_color_image_to_max_side(ctx, ci);
-            let fs = if over_limit {
-                (ci.size[0] as f32 / lw.max(1) as f32).min(1.0)
+        if let Some(init) = initial_fit {
+            if init.logical_width > 0 && init.logical_height > 0 {
+                src.logical_width = init.logical_width;
+                src.logical_height = init.logical_height;
+            }
+            let orig_w = init.rgba.width() as usize;
+            let ci = fit_color_image_to_max_side(ctx, color_image_from_rgba(init.rgba));
+            let fs = if ci.size[0] != orig_w {
+                ci.size[0] as f32 / src.logical_width.max(1) as f32
             } else {
-                fs
+                init.fit_scale
             };
             src.fit_tex = Some(load_color_tex(ctx, "eng-fit-init", ci, FIT_TEX_OPTS));
             src.fit_scale = fs.max(1e-4);
@@ -1406,11 +1418,7 @@ impl ViewEngine {
                             let orig_w = color_image.size[0];
                             let ci = fit_color_image_to_max_side(ctx, color_image);
                             let fs = if ci.size[0] != orig_w {
-                                (ci.size[0] as f32 / src.logical_width.max(1) as f32).min(1.0)
-                            } else if ci.size[0] == src.logical_width as usize
-                                && ci.size[1] == src.logical_height as usize
-                            {
-                                1.0
+                                ci.size[0] as f32 / src.logical_width.max(1) as f32
                             } else {
                                 fit_scale
                             };
@@ -1556,7 +1564,7 @@ impl ViewEngine {
                 if src.key != res.source_key {
                     continue;
                 }
-                let tex = load_color_tex(ctx, "eng-tile", ci, TextureOptions::LINEAR);
+                let tex = load_color_tex(ctx, "eng-tile", ci, FIT_TEX_OPTS);
                 let bytes = (tex.size()[0] * tex.size()[1] * 4) as usize;
                 insert_tile_entry(
                     src,
@@ -1578,7 +1586,7 @@ impl ViewEngine {
     }
 }
 
-const FIT_TEX_OPTS: TextureOptions = TextureOptions {
+pub(crate) const FIT_TEX_OPTS: TextureOptions = TextureOptions {
     magnification: TextureFilter::Linear,
     minification: TextureFilter::Linear,
     wrap_mode: eframe::egui::TextureWrapMode::ClampToEdge,
@@ -1803,8 +1811,22 @@ impl ViewEngine {
             let (b, t) = vector_tile_plan(scale_phys_raw);
             (b, t, false)
         } else {
-            let (b, t, skip) = raster_tile_plan(snapped_scale_phys, src.fit_scale);
-            (b, t, skip)
+            let prev_active = src
+                .last_tile_bucket
+                .is_some_and(|b| b != RASTER_NATIVE_BUCKET);
+            let want_tiles = if prev_active {
+                scale_phys_raw > src.fit_scale * 1.0
+            } else {
+                scale_phys_raw > src.fit_scale * 1.05
+            };
+            if !want_tiles {
+                src.last_tile_bucket = Some(RASTER_NATIVE_BUCKET);
+                (RASTER_NATIVE_BUCKET, 1.0, true)
+            } else {
+                let (b, t, _) = raster_tile_plan(snapped_scale_phys, src.fit_scale);
+                src.last_tile_bucket = Some(b);
+                (b, t, false)
+            }
         };
 
         if skip_tiles {
@@ -2570,6 +2592,29 @@ fn build_background_base(
         false,
     ))
 }
+/// 邻图预读专用：直接复用正式底图的 `build_background_base` 解码函数，
+/// 保证预读首帧与正式底图的解码器、逻辑尺寸基准、边长上限、ICC 与 `fit_scale` 完全一致。
+pub(crate) fn decode_initial_fit_prefetch(
+    path: &Path,
+    page: usize,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<InitialFit, String> {
+    let kind = decode::detect_kind(path);
+    let pdf_base_scale = default_pdf_base_scale(path);
+    let (rgba, fit_scale, page_count, lw, lh, _, _, _) =
+        build_background_base(path, page, kind, pdf_base_scale, is_cancelled)?;
+    if is_cancelled() {
+        return Err(ERR_CANCELLED.into());
+    }
+    Ok(InitialFit {
+        rgba,
+        fit_scale,
+        logical_width: lw.max(1),
+        logical_height: lh.max(1),
+        page_count: page_count.max(1),
+    })
+}
+
 pub fn read_lightweight_meta_cancellable(
     path: &Path,
     page: usize,
@@ -2776,6 +2821,43 @@ mod tests {
         assert_eq!(tex2.size(), [512, 1024]);
     }
 
+    #[test]
+    fn prefetch_initial_fit_matches_background_base_fit_scale() {
+        let dir = std::env::temp_dir().join(format!(
+            "kv-prefetch-fit-match-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("grad.png");
+        let img = image::RgbaImage::from_fn(1200, 1800, |x, y| {
+            image::Rgba([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8, 255])
+        });
+        img.save(&path).unwrap();
+
+        let init = decode_initial_fit_prefetch(&path, 0, &|| false).expect("prefetch fit");
+        let (bg_img, bg_scale, _pc, bg_lw, bg_lh, _vec, _bs, _po) =
+            build_background_base(&path, 0, FileKind::Raster, 1.0, &|| false).expect("background base");
+
+        assert_eq!((init.logical_width, init.logical_height), (bg_lw, bg_lh));
+        assert!((init.fit_scale - bg_scale).abs() < 1e-5, "预取 fit_scale 必须与正式底图一致");
+        assert_eq!(init.rgba.dimensions(), bg_img.dimensions(), "预取像素尺寸必须与正式底图一致");
+
+        // Engine open with this initial_fit must carry identical logical size and fit_scale
+        // so engine.draw uses the same fit plan from frame 1.
+        let ctx = egui::Context::default();
+        let mut engine = ViewEngine::new();
+        engine.open(&ctx, &path, 0, FileKind::Raster, Some(init.clone()));
+        assert!(engine.is_ready());
+        assert_eq!(engine.logical_size(), Some((bg_lw, bg_lh)));
+        assert!((engine.current.as_ref().unwrap().fit_scale - bg_scale).abs() < 1e-5, "engine_fs={} bg_scale={} init_fs={} ci_w={} bg_w={} lw={}", engine.current.as_ref().unwrap().fit_scale, bg_scale, init.fit_scale, engine.current.as_ref().unwrap().fit_tex.as_ref().unwrap().size()[0], bg_img.width(), bg_lw);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn make_job(bucket: u32, tx: i32, ty: i32, rank: u8, prio: f32, generation: u64) -> TileJob {
         let id = TileKey {
             scale_bucket: bucket,
@@ -2960,6 +3042,7 @@ mod tests {
             preview_only: false,
             fit_tex: None,
             fit_scale: 1.0,
+            last_tile_bucket: None,
             tiles: HashMap::new(),
             lru: VecDeque::new(),
             tile_bytes: 0,

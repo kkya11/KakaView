@@ -13,7 +13,6 @@ use crate::decode::{self, DecodedImage};
 const MAX_FULL_RUNNING: usize = 1;
 const MAX_BG_RUNNING: usize = 3;
 const MAX_FIT_PREFETCH_RUNNING: usize = 1;
-const PREFETCH_FIT_EDGE: u32 = 1600;
 const THUMB_CACHE_WRITE_QUEUE_CAP: usize = 32;
 const PANIC_ERROR: &str = "解码器内部异常，已跳过该文件";
 
@@ -759,38 +758,16 @@ fn decode_fit_prefetch(
         return Err("已取消当前图片的解码".into());
     }
     let kind = decode::detect_kind(path);
-    let pdf_like = matches!(kind, decode::FileKind::Pdf | decode::FileKind::AiPdf);
-    let bs = if pdf_like {
-        crate::view_engine::pdf_page_pts(path)
-            .map(|(w, h)| 2200.0f32 / w.max(h).max(1.0))
-            .unwrap_or(96.0 / 72.0)
-    } else {
-        1.0
-    };
-    let pw_holder = decode::get_pdf_password(path);
-    let mut dec = crate::region_decoder::RegionDecoder::open(path, page, bs, pw_holder.as_deref())?;
-    let (lw, lh) = dec.logical_size();
-    let edge = PREFETCH_FIT_EDGE.min(lw.max(lh).max(1));
-    let (mut img, _) = dec.decode_fit_cancellable(edge, &cancelled)?;
+    let init = crate::view_engine::decode_initial_fit_prefetch(path, page, &cancelled)?;
     if cancelled() {
         return Err("已取消当前图片的解码".into());
     }
-    if !dec.cmyk_handled_by_wic
-        && let Some(icc) = &dec.icc_profile
-    {
-        crate::color_mgmt::rgb_profile_to_srgba(&mut img, icc);
-    }
-    let page_count = if kind.supports_pages() {
-        dec.page_count().max(1)
-    } else {
-        1
-    };
     Ok(DecodedImage {
-        rgba: Arc::new(img),
+        rgba: Arc::new(init.rgba),
         meta: decode::FileMeta {
-            width: lw,
-            height: lh,
-            page_count,
+            width: init.logical_width,
+            height: init.logical_height,
+            page_count: init.page_count,
             ..Default::default()
         },
         kind,

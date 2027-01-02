@@ -66,6 +66,8 @@ struct PrefetchedFit {
     key: ImageKey,
     stamp: Option<FileStamp>,
     rgba: Arc<image::RgbaImage>,
+    meta: crate::decode::FileMeta,
+    fit_scale: f32,
 }
 
 struct ThumbFilterCache {
@@ -2469,6 +2471,11 @@ impl ViewerState {
         }
     }
 
+    pub fn prepare_canvas_frame(&mut self, ctx: &egui::Context) {
+        self.sync_engine_for_current(ctx);
+        self.engine.poll(ctx);
+    }
+
     pub fn next_page(&mut self) {
         self.sync_engine_page_count();
         if self.page_count > 1 && self.page + 1 < self.page_count {
@@ -2765,16 +2772,23 @@ impl ViewerState {
         {
             return;
         }
+        let fit_scale = decoded
+            .rgba
+            .width()
+            .max(1) as f32
+            / decoded.meta.width.max(decoded.rgba.width()).max(1) as f32;
         self.prefetched_fits.retain(|entry| entry.key != key);
         self.prefetched_fits.push_back(PrefetchedFit {
             key,
             stamp,
             rgba: decoded.rgba.clone(),
+            meta: decoded.meta.clone(),
+            fit_scale,
         });
         self.prune_prefetched_fits();
     }
 
-    fn take_prefetched_fit(&mut self, key: &ImageKey) -> Option<(image::RgbaImage, f32)> {
+    fn take_prefetched_fit(&mut self, key: &ImageKey) -> Option<crate::view_engine::InitialFit> {
         let pos = self
             .prefetched_fits
             .iter()
@@ -2788,7 +2802,15 @@ impl ViewerState {
         if rgba.width() == 0 || rgba.height() == 0 {
             return None;
         }
-        Some((rgba, 1.0))
+        let logical_width = entry.meta.width.max(rgba.width());
+        let logical_height = entry.meta.height.max(rgba.height());
+        Some(crate::view_engine::InitialFit {
+            rgba,
+            fit_scale: entry.fit_scale,
+            logical_width,
+            logical_height,
+            page_count: entry.meta.page_count.max(1),
+        })
     }
 
     fn request_full_current(&mut self) {
@@ -2905,28 +2927,7 @@ impl ViewerState {
             return;
         }
 
-        // 若缩略图已在内存，先上屏作为临时预览，完整图随后替换。
         let kind = self.kind.unwrap_or_else(|| decode::detect_kind(&key.path));
-        let thumb_key = ThumbKey {
-            path: key.path.clone(),
-            page: key.page,
-        };
-        if let Some(tex) = self
-            .thumb_textures
-            .get(&thumb_key)
-            .and_then(|entry| entry.as_ref())
-            .cloned()
-        {
-            let (width, height) = self
-                .thumb_dimensions
-                .get(&thumb_key)
-                .copied()
-                .unwrap_or((tex.size()[0] as u32, tex.size()[1] as u32));
-            let mut meta = crate::decode::FileMeta::default();
-            meta.width = width;
-            meta.height = height;
-            self.install_current_texture(key.clone(), tex, kind, meta, true);
-        }
         if !matches!(kind, FileKind::Psd | FileKind::AiEps | FileKind::Eps) {
             self.submit_thumb_job(&key.path, key.page, 1);
         }
@@ -2998,6 +2999,23 @@ impl ViewerState {
         meta: crate::decode::FileMeta,
         provisional: bool,
     ) {
+        if provisional {
+            if self.current_image_key().as_ref() != Some(&key) {
+                return;
+            }
+            if self.engine.is_key_active(&key.path, key.page) && self.engine.is_ready() {
+                return;
+            }
+            let new_px = tex.size()[0].max(tex.size()[1]);
+            if let Some(existing) = self.view.as_ref()
+                && existing.key == key
+            {
+                let cur_px = existing.texture.size()[0].max(existing.texture.size()[1]);
+                if !existing.provisional || cur_px >= new_px {
+                    return;
+                }
+            }
+        }
         if !provisional {
             self.pending_image = None;
             self.cancelled_password_paths.remove(&norm_key(&key.path));
@@ -3081,25 +3099,24 @@ impl ViewerState {
             }
         }
 
-        // 新引擎 fit 底图一到就挂到 view，供画布外框、鹰眼与导出参考使用（不解码额外大图）
-        if self.engine.is_ready_or_active() {
+        // 只有正式底图（BaseReady）就绪后，才把引擎 fit 纹理同步进 view 并结束 provisional 状态；
+        // 预取 initial_fit 阶段保留 view 原标记，避免半清晰预览阻断后续更好的预览或干扰保留帧判断。
+        if self.engine.is_ready() {
             if let Some((lw, lh)) = self.engine.logical_size() {
                 if let Some(cur_key) = self.current_image_key() {
                     if self.engine.is_key_active(&cur_key.path, cur_key.page) {
                         let fit_tex = self.engine.fit_texture();
                         let need_install = match (&self.view, &fit_tex) {
                             (None, Some(_)) => true,
-                            (Some(v), Some(_)) => v.key != cur_key,
+                            (Some(v), Some(_)) => v.key != cur_key || v.provisional,
                             _ => false,
                         };
                         if need_install {
                             if let Some(ft) = fit_tex {
                                 let kind = self.kind.unwrap_or_else(|| decode::detect_kind(&cur_key.path));
                                 let mut m = self.meta.clone();
-                                if m.width == 0 {
-                                    m.width = lw;
-                                    m.height = lh;
-                                }
+                                m.width = lw;
+                                m.height = lh;
                                 m.page_count = self.page_count;
                                 self.install_current_texture(cur_key.clone(), ft, kind, m, false);
                             }
@@ -3109,9 +3126,6 @@ impl ViewerState {
                                 if !matches!(self.kind, Some(FileKind::Pdf | FileKind::AiPdf)) {
                                     view.meta.width = lw;
                                     view.meta.height = lh;
-                                }
-                                if view.provisional {
-                                    view.provisional = false;
                                 }
                                 if let Some(ft) = &fit_tex {
                                     if view.texture.id() != ft.id() {
@@ -3624,29 +3638,6 @@ impl ViewerState {
                                     color_image.unwrap_or_else(|| to_color_image(&decoded.rgba)),
                                     &format!("thumb-{}-{}", path.to_string_lossy(), page),
                                 );
-                                let preview_is_better = self.view.as_ref().is_some_and(|view| {
-                                    view.key.path == path
-                                        && view.key.page == page
-                                        && view.provisional
-                                        && view.texture.size()[0].max(view.texture.size()[1])
-                                            >= tex.size()[0].max(tex.size()[1])
-                                });
-                                let engine_drawing =
-                                    self.current_image_key().as_ref().is_some_and(|ck| {
-                                        self.engine.is_key_active(&ck.path, ck.page)
-                                            && self.engine.is_ready()
-                                    });
-                                let show_as_preview = !engine_drawing
-                                    && !preview_is_better
-                                    && self.current_image_key().is_some_and(|key| {
-                                        key.path == path
-                                            && key.page == page
-                                    })
-                                    && self
-                                        .view
-                                        .as_ref()
-                                        .map(|view| view.provisional)
-                                        .unwrap_or(true);
                                 let source_size =
                                     if decoded.meta.width > 0 && decoded.meta.height > 0 {
                                         (decoded.meta.width, decoded.meta.height)
@@ -3690,18 +3681,6 @@ impl ViewerState {
                                         self.thumb_failed.remove(&old);
                                         loaded_count -= 1;
                                     }
-                                }
-                                if show_as_preview {
-                                    let key = ImageKey {
-                                        path: path.clone(),
-                                        page,
-                                    };
-                                    let kind =
-                                        self.kind.unwrap_or_else(|| decode::detect_kind(&path));
-                                    let mut meta = crate::decode::FileMeta::default();
-                                    meta.width = source_size.0;
-                                    meta.height = source_size.1;
-                                    self.install_current_texture(key, tex, kind, meta, true);
                                 }
                             }
                             Err(err) => {
@@ -4258,21 +4237,54 @@ impl ViewerState {
         })
     }
 
+    pub fn canvas_view_texture(&self) -> Option<TextureHandle> {
+        let cur = self.current_image_key();
+        let engine_fit_for_cur = cur.as_ref().and_then(|ck| {
+            if self.engine.is_key_active(&ck.path, ck.page) {
+                self.engine.fit_texture()
+            } else {
+                None
+            }
+        });
+        let engine_ready = cur.as_ref().is_some_and(|ck| {
+            self.engine.is_key_active(&ck.path, ck.page) && self.engine.is_ready()
+        });
+        if let Some(view) = self.view.as_ref() {
+            if Some(&view.key) == cur.as_ref() {
+                return if engine_ready {
+                    engine_fit_for_cur.or_else(|| Some(view.texture.clone()))
+                } else {
+                    Some(view.texture.clone())
+                };
+            }
+            if engine_ready {
+                return engine_fit_for_cur.or_else(|| Some(view.texture.clone()));
+            }
+            if self.engine_showing_retained_view() || engine_fit_for_cur.is_none() {
+                return Some(view.texture.clone());
+            }
+        }
+        engine_fit_for_cur.or_else(|| self.view.as_ref().map(|v| v.texture.clone()))
+    }
+
     pub fn base_size_for_texture(&self, tex: &TextureHandle) -> Vec2 {
-        if self.engine_showing_retained_view()
-            && let Some(view) = self.view.as_ref()
+        if let Some(view) = self.view.as_ref()
+            && view.texture.id() == tex.id()
         {
             return view.display_base_size();
         }
-        if self.engine.is_ready_or_active()
+        if let Some(ck) = self.current_image_key()
+            && self.engine.is_key_active(&ck.path, ck.page)
             && let Some((w, h)) = self.engine.logical_size()
         {
             return Vec2::new(w as f32, h as f32);
         }
-        self.view
-            .as_ref()
-            .map(CurrentImage::display_base_size)
-            .unwrap_or_else(|| Vec2::new(tex.size()[0] as f32, tex.size()[1] as f32))
+        if let Some(view) = self.view.as_ref()
+            && self.current_image_key().as_ref() == Some(&view.key)
+        {
+            return view.display_base_size();
+        }
+        Vec2::new(tex.size()[0] as f32, tex.size()[1] as f32)
     }
 
     pub fn draw_canvas_image(
@@ -4284,6 +4296,45 @@ impl ViewerState {
     ) {
         self.last_canvas_rect = Some(canvas_rect);
         self.sync_pixels_per_point(ui.ctx().pixels_per_point());
+        // 先同步并轮询引擎，再读取纹理与几何：新图 fit_tex 在本帧 poll 中刚就绪时，
+        // 当帧立即按新图尺寸与 fit 缩放绘制，绝不出现“用旧图缩放画一帧新图、下一帧再缩回”的跳动。
+        self.sync_engine_for_current(ui.ctx());
+        self.engine.poll(ui.ctx());
+        let engine_for_current = self.current_image_key().is_some_and(|ck| {
+            self.engine.is_key_active(&ck.path, ck.page)
+        });
+        let checker = self.canvas_bg == CanvasBg::Checkerboard;
+
+        if self.engine_showing_retained_view() {
+            let draw_tex = self.view.as_ref().map(|v| v.texture.clone()).unwrap_or_else(|| tex.clone());
+            let base_size = self.base_size_for_texture(&draw_tex);
+            let (base_w, base_h) = (base_size.x, base_size.y);
+            if self.fit_mode {
+                let (_, fit_factor) = self.display_target_size(base_w, base_h, canvas_rect.size());
+                self.target_zoom = fit_factor;
+            }
+            self.pan_velocity = Vec2::ZERO;
+            self.zoom = self.target_zoom;
+            self.offset = self.target_offset;
+            self.angle_deg = self.target_angle_deg;
+            self.flip_anim_h = if self.flip_h { -1.0 } else { 1.0 };
+            self.flip_anim_v = if self.flip_v { -1.0 } else { 1.0 };
+            self.lift_amount = 0.0;
+            self.lift_active = false;
+            self.clamp_pan_offset();
+            let center = self.canvas_origin(canvas_rect) + self.offset;
+            let (sin, cos) = self.angle_deg.to_radians().sin_cos();
+            let (hw, hh) = (base_w * self.zoom * 0.5, base_h * self.zoom * 0.5);
+            let (w, h) = (hw * self.flip_anim_h, hh * self.flip_anim_v);
+            let corners = [(-w, -h), (w, -h), (w, h), (-w, h)]
+                .map(|(x, y)| pos2(center.x + x * cos - y * sin, center.y + x * sin + y * cos));
+            self.last_drawn_corners = Some(corners);
+            draw_canvas_quad(ui, canvas_rect, &draw_tex, &corners, 1.0);
+            self.loading = false;
+            ui.ctx().request_repaint();
+            return;
+        }
+
         let base_size = self.base_size_for_texture(tex);
         let (base_w, base_h) = (base_size.x, base_size.y);
         let origin = self.canvas_origin(canvas_rect);
@@ -4293,46 +4344,21 @@ impl ViewerState {
         }
 
         self.pan_velocity = Vec2::ZERO;
-
-        // 纯净跟手策略：默认消除缩放/平移/旋转阻尼蠕动，保证 1:1 及整数倍缩放立即精确收敛；
-        // 只有长按拎起反馈保留极轻微过渡，且 1:1 时禁用浮起缩放以保持点对点。
         self.zoom = self.target_zoom;
         self.offset = self.target_offset;
-        let flip_h_target = if self.flip_h { -1.0 } else { 1.0 };
-        let flip_v_target = if self.flip_v { -1.0 } else { 1.0 };
+        self.flip_anim_h = if self.flip_h { -1.0 } else { 1.0 };
+        self.flip_anim_v = if self.flip_v { -1.0 } else { 1.0 };
         self.angle_deg = self.target_angle_deg;
-        self.flip_anim_h = flip_h_target;
-        self.flip_anim_v = flip_v_target;
         self.lift_amount = 0.0;
         self.lift_active = false;
-
         self.clamp_pan_offset();
         let center = origin + self.offset;
         let rad = self.angle_deg.to_radians();
         let (sin, cos) = rad.sin_cos();
-        let hw = base_w * self.zoom * 0.5;
-        let hh = base_h * self.zoom * 0.5;
-
-        let w = hw * self.flip_anim_h;
-        let h = hh * self.flip_anim_v;
+        let (hw, hh) = (base_w * self.zoom * 0.5, base_h * self.zoom * 0.5);
+        let (w, h) = (hw * self.flip_anim_h, hh * self.flip_anim_v);
         let corners = [(-w, -h), (w, -h), (w, h), (-w, h)]
             .map(|(x, y)| pos2(center.x + x * cos - y * sin, center.y + x * sin + y * cos));
-
-        self.sync_engine_for_current(ui.ctx());
-        self.engine.poll(ui.ctx());
-        let engine_for_current = self.current_image_key().is_some_and(|ck| {
-            self.engine.is_key_active(&ck.path, ck.page)
-        });
-        let checker = self.canvas_bg == CanvasBg::Checkerboard;
-        if self.engine_showing_retained_view() {
-            // 新 fit_tex 未就绪时按上一帧自身宽高比原样绘制，避免被拉伸到新逻辑尺寸；
-            // fit_tex（预取 initial_fit 或底图）一到即由下方 engine.draw 无缝替换。
-            self.last_drawn_corners = Some(corners);
-            draw_canvas_quad(ui, canvas_rect, tex, &corners, 1.0);
-            self.loading = false;
-            ui.ctx().request_repaint();
-            return;
-        }
         let engine_handled = engine_for_current
             && self.engine.draw(
                 ui,
@@ -6508,7 +6534,7 @@ pub fn upload_color_image(
     name: &str,
 ) -> TextureHandle {
     let image = crate::view_engine::fit_color_image_to_max_side(ctx, image);
-    ctx.load_texture(name.to_string(), image, TextureOptions::LINEAR)
+    ctx.load_texture(name.to_string(), image, crate::view_engine::FIT_TEX_OPTS)
 }
 
 pub fn upload_rgba(ctx: &egui::Context, rgba: &image::RgbaImage, name: &str) -> TextureHandle {
@@ -6744,7 +6770,7 @@ mod tests {
             assert!(st.prefetched_fits.iter().any(|e| e.key == a_key && e.rgba.width() == 72));
         }
 
-        let initial = st.take_prefetched_fit(&a_key).map(|(img, _)| img.width());
+        let initial = st.take_prefetched_fit(&a_key).map(|fit| fit.rgba.width());
         assert_eq!(initial, Some(72));
         assert!(!st.prefetched_fits.iter().any(|e| e.key == a_key));
 
@@ -6756,16 +6782,22 @@ mod tests {
                 key: ImageKey { path: paths[idx].clone(), page: 0 },
                 stamp: st.snapshot_stamp(&paths[idx]),
                 rgba: Arc::new(image::RgbaImage::new(4, 4)),
+                meta: crate::decode::FileMeta { width: 4, height: 4, page_count: 1, ..Default::default() },
+                fit_scale: 1.0,
             });
             st.prefetched_fits.push_back(PrefetchedFit {
                 key: ImageKey { path: paths[idx].clone(), page: 0 },
                 stamp: st.snapshot_stamp(&paths[idx]),
                 rgba: Arc::new(image::RgbaImage::new(4, 4)),
+                meta: crate::decode::FileMeta { width: 4, height: 4, page_count: 1, ..Default::default() },
+                fit_scale: 1.0,
             });
             st.prefetched_fits.push_back(PrefetchedFit {
                 key: far_key.clone(),
                 stamp: st.snapshot_stamp(&far_key.path),
                 rgba: Arc::new(image::RgbaImage::new(4, 4)),
+                meta: crate::decode::FileMeta { width: 4, height: 4, page_count: 1, ..Default::default() },
+                fit_scale: 1.0,
             });
             st.prune_prefetched_fits();
             assert!(st.prefetched_fits.len() <= 2, "缓存容量不得超过 2");
@@ -7209,6 +7241,110 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         false
+    }
+
+    #[test]
+    fn thumb_completion_never_flashes_low_res_thumbnail_on_canvas() {
+        let (_t, paths) = make_media(&[("a.png", 600, 400), ("b.png", 800, 600)]);
+        let (a, b) = (paths[0].clone(), paths[1].clone());
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(egui::RawInput { max_texture_side: Some(8192), ..Default::default() }, |_| {});
+        let mut st = ViewerState::new(test_config());
+        st.thumb_open = true;
+        st.set_files(vec![a.clone(), b.clone()], 0);
+        assert!(pump_until(&mut st, &ctx, Duration::from_secs(10), |st| {
+            st.engine.is_key_active(&a, 0) && st.engine.is_ready()
+        }), "A 底图应就绪");
+        st.tick_hi_res_rerender(&ctx);
+        st.drain_results(&ctx);
+
+        // Switch to B without waiting for B's fit texture; B's thumbnail arrives while engine not ready.
+        st.select_index(1, 1.0);
+        let thumb_meta = crate::decode::FileMeta {
+            width: 800,
+            height: 600,
+            page_count: 1,
+            ..Default::default()
+        };
+        st.pool.deliver_finished_for_test(
+            JobKey::Thumb { path: b.clone(), page: 0 },
+            st.snapshot_stamp(&b),
+            Ok(crate::decode::DecodedImage {
+                rgba: Arc::new(image::RgbaImage::new(288, 216)),
+                meta: thumb_meta,
+                kind: FileKind::Raster,
+                gif_frames: Vec::new(),
+            }),
+        );
+        st.drain_results(&ctx);
+        assert!(
+            st.view.as_ref().is_none_or(|v| v.texture.size()[0].max(v.texture.size()[1]) > 300),
+            "缩略图结果绝不得安装成主画布纹理"
+        );
+        assert!(st.thumb_for_path(&b).is_some(), "缩略图仍正常进入缩略图面板缓存");
+
+        // Direct provisional installation rules: never overwrite a sharper same-key preview or ready engine.
+        let hi_tex = ctx.load_texture("test-hi", egui::ColorImage::new([1200, 900], vec![egui::Color32::WHITE; 1200 * 900]), egui::TextureOptions::LINEAR);
+        let lo_tex = ctx.load_texture("test-lo", egui::ColorImage::new([288, 216], vec![egui::Color32::WHITE; 288 * 216]), egui::TextureOptions::LINEAR);
+        let mut m_hi = crate::decode::FileMeta { width: 800, height: 600, ..Default::default() };
+        st.install_current_texture(ImageKey { path: b.clone(), page: 0 }, hi_tex.clone(), FileKind::Raster, m_hi.clone(), true);
+        assert!(st.view.as_ref().is_some_and(|v| v.texture.id() == hi_tex.id()));
+        // Lower-res provisional arrives later: must be rejected.
+        st.install_current_texture(ImageKey { path: b.clone(), page: 0 }, lo_tex.clone(), FileKind::Raster, m_hi.clone(), true);
+        assert_eq!(st.view.as_ref().unwrap().texture.id(), hi_tex.id(), "低分辨率临时预览不得覆盖更高清预览");
+        m_hi.width = 0;
+    }
+
+    #[test]
+    fn engine_canvas_geometry_applies_new_fit_in_same_frame_it_appears() {
+        let (_t, paths) = make_media(&[("wide.png", 1200, 400), ("tall.png", 400, 1200)]);
+        let (wide, tall) = (paths[0].clone(), paths[1].clone());
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(egui::RawInput { max_texture_side: Some(8192), ..Default::default() }, |_| {});
+        let mut st = ViewerState::new(test_config());
+        st.set_files(vec![wide.clone(), tall.clone()], 0);
+        let wide_idx = st.files.iter().position(|p| p == &wide).unwrap();
+        st.select_index(wide_idx, 1.0);
+        let ok = pump_until(&mut st, &ctx, Duration::from_secs(10), |st| {
+            st.engine.is_key_active(&wide, 0) && st.engine.is_ready()
+        });
+        assert!(ok, "st.engine key={:?} err={:?} view={:?}", st.engine.current_key(), st.error, st.view.as_ref().map(|v| (v.key.path.clone(), v.texture.size(), v.provisional)));
+        st.tick_hi_res_rerender(&ctx);
+        st.drain_results(&ctx);
+
+        let tall_idx = st.files.iter().position(|p| p == &tall).unwrap();
+        st.select_index(tall_idx, 1.0);
+        let canvas_rect = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(1200.0, 900.0));
+        let mut saw_new_tex = false;
+        for _ in 0..200 {
+            st.tick_hi_res_rerender(&ctx);
+            st.drain_results(&ctx);
+            st.prepare_canvas_frame(&ctx);
+            let tex = st.canvas_view_texture();
+            if let Some(tex) = tex {
+                let drawn_tex_id = st.view.as_ref().map(|v| v.texture.id());
+                let _ = ctx.run_ui(egui::RawInput { max_texture_side: Some(8192), ..Default::default() }, |ui| {
+                    st.draw_canvas_image(ui, canvas_rect, &tex, 0.016);
+                });
+                if st.engine.is_key_active(&tall, 0) && st.engine.is_ready() {
+                    assert_eq!(Some(tex.id()), drawn_tex_id.or(Some(tex.id())), "引擎就绪后 view 与画布纹理一致");
+                    // tall (400x1200) fit factor on 1200x900 canvas must match tall aspect, never wide aspect
+                    let expected_fit = st.display_target_size(400.0, 1200.0, canvas_rect.size()).1;
+                    assert!((st.zoom - expected_fit).abs() < 1e-4, "新 fit 出现的同一帧 zoom 就必须是新图 fit 值");
+                    assert!(!st.engine_showing_retained_view());
+                    saw_new_tex = true;
+                    break;
+                } else if st.view.as_ref().is_some_and(|v| v.key.path == wide) {
+                    // While showing retained wide image, zoom and base size must belong to wide (1200x400)
+                    let base = st.base_size_for_texture(&tex);
+                    assert!((base.x - 1200.0).abs() < 0.01 && (base.y - 400.0).abs() < 0.01);
+                    let expected_fit = st.display_target_size(1200.0, 400.0, canvas_rect.size()).1;
+                    assert!((st.zoom - expected_fit).abs() < 1e-4, "显示保留帧时缩放系数必须属于保留帧自身");
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(saw_new_tex, "tall 图底图应最终上屏");
     }
 
     #[test]

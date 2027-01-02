@@ -22,26 +22,8 @@ pub fn draw_top_overlay(app: &mut super::KakaViewApp, ui: &mut Ui, win_rect: Rec
         d.insert_temp(Id::new("kv-topbar-controls-rect"), right_rect);
     });
     window_shell::set_caption_exclusions(&[]);
-    let left_drawer_visible = app.st.thumb_open && app.st.has_files() && !app.clean_mode;
-    let drawer_right = win_rect.min.x + 14.0 + theme::DRAWER_W;
     let mut pill_hole: Option<(f32, f32)> = None;
-    let left_right = if left_drawer_visible {
-        let pill_x = drawer_right + 10.0;
-        let (pill_end, pill_rect) = draw_file_pill(
-            app,
-            ui,
-            pill_x,
-            win_rect,
-            right_rect.min.x - 12.0,
-            pal,
-        );
-        pill_hole = pill_rect.map(|r| pill_hole_x_range(r, win_rect.min.x));
-        if pill_end > pill_x + 1.0 {
-            pill_end.max(drawer_right)
-        } else {
-            drawer_right
-        }
-    } else if app.st.has_files() {
+    let left_right = if app.st.has_files() {
         let (pill_end, pill_rect) = draw_file_pill(
             app,
             ui,
@@ -896,5 +878,58 @@ fn show_export_submenu(app: &mut super::KakaViewApp, ui: &mut Ui) {
             ui.ctx().copy_text(path.to_string_lossy().to_string());
             app.st.toast_accent("已复制文件路径");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::right_click_tests;
+
+    #[test]
+    fn file_pill_stays_at_top_left_when_thumb_drawer_toggles() {
+        let mut app = right_click_tests::test_app();
+        let dir = std::env::temp_dir().join(format!(
+            "kv-pill-pos-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("sample.png");
+        image::RgbImage::new(8, 8).save(&p).unwrap();
+        app.st.set_files(vec![p.clone()], 0);
+        app.st.thumb_open = false;
+
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        theme::apply_visuals(&ctx, config::UiTheme::Dark);
+        let win_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(1600.0, 1000.0));
+
+        let pill_min_x_for = |app: &mut super::super::KakaViewApp| -> f32 {
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(win_rect),
+                    ..Default::default()
+                },
+                |root_ui| {
+                    egui::CentralPanel::default().show(root_ui, |ui| {
+                        draw_top_overlay(app, ui, win_rect);
+                    });
+                },
+            );
+            ctx.data(|d| d.get_temp::<Rect>(Id::new("kv-file-pill-rect")))
+                .expect("file pill rect must exist when a file is open")
+                .min
+                .x
+        };
+
+        let x_closed = pill_min_x_for(&mut app);
+        app.st.set_thumb_panel(true, win_rect.width());
+        let x_open = pill_min_x_for(&mut app);
+        app.st.set_thumb_panel(false, win_rect.width());
+        let x_closed_again = pill_min_x_for(&mut app);
+
+        assert!((x_closed - (win_rect.min.x + 14.0)).abs() < 0.01);
+        assert_eq!(x_closed, x_open, "打开缩略图面板时左上角标题胶囊不得右移");
+        assert_eq!(x_closed, x_closed_again);
     }
 }

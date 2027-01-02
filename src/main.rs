@@ -1120,15 +1120,8 @@ impl KakaViewApp {
             return;
         }
 
-        let cur_for_eng = self.st.current_image_key();
-        let engine_tex = cur_for_eng.as_ref().and_then(|ck| {
-            if self.st.engine.is_key_active(&ck.path, ck.page) {
-                self.st.engine.fit_texture()
-            } else {
-                None
-            }
-        });
-        let view_tex_opt = self.st.view.as_ref().map(|v| v.texture.clone()).or(engine_tex);
+        self.st.prepare_canvas_frame(ui.ctx());
+        let view_tex_opt = self.st.canvas_view_texture();
         if let Some(view_tex) = view_tex_opt {
             let base_size = self.st.base_size_for_texture(&view_tex);
             let (_, fit_factor) =
@@ -2361,11 +2354,7 @@ impl KakaViewApp {
         painter.rect_filled(img_rect, CornerRadius::same(4), pal.surface_muted);
         let thumb_rect = Rect::from_center_size(img_rect.center(), vec2(draw_w, draw_h));
 
-        let be_tex = self
-            .st
-            .engine
-            .fit_texture()
-            .or_else(|| self.st.view.as_ref().map(|v| v.texture.clone()));
+        let be_tex = self.st.canvas_view_texture();
         if let Some(view_tex) = be_tex {
             // 缩略图跟随画布当前角度与翻转方向绘制
             let uv_scale = fit_s / zoom_logical;
@@ -4492,7 +4481,7 @@ mod escape_tests {
 mod right_click_tests {
     use super::*;
 
-    fn test_app() -> KakaViewApp {
+    pub(crate) fn test_app() -> KakaViewApp {
         let mut st = ViewerState::new(config::AppConfig::default());
         st.toolbar_pinned = false;
         st.lift_active = true;
